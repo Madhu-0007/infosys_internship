@@ -1,33 +1,38 @@
 """
-ui — Modular Streamlit Trading Terminal Presentation Layer.
+ui — Streamlit presentation layer for Competitor Price Intelligence.
 """
-from ui.styles import inject_terminal_css
-from ui.common import render_plotly_chart, safe_button, safe_dataframe
 from ui.charts import (
-    render_sparkline_chart,
-    render_divergence_chart,
-    render_sentiment_donut,
+    chart_platform_spread,
+    chart_group_average_prices,
+    chart_price_distribution,
+    chart_winner_by_category,
+    chart_price_history,
+    chart_sentiment_breakdown,
+    chart_ml_benchmark,
 )
-from ui.components.topbar import render_topbar
-from ui.components.controls import render_controls_and_drilldown, CATEGORY_DISPLAY_MAP
-from ui.components.kpis import render_kpi_strip
-from ui.components.price_feed import render_price_drop_feed
-from ui.components.product_card import render_product_card
-from ui.components.detail_view import render_product_detail_view
+from ui.components import (
+    init_app_state,
+    render_filter_bar,
+    render_kpi_strip,
+    render_catalog,
+    render_market_insights,
+    render_product_detail,
+    render_ml_view,
+)
 
 __all__ = [
-    "inject_terminal_css",
-    "render_plotly_chart",
-    "safe_button",
-    "safe_dataframe",
-    "render_sparkline_chart",
-    "render_divergence_chart",
-    "render_sentiment_donut",
-    "render_topbar",
-    "render_controls_and_drilldown",
-    "CATEGORY_DISPLAY_MAP",
+    "chart_platform_spread",
+    "chart_group_average_prices",
+    "chart_price_distribution",
+    "chart_winner_by_category",
+    "chart_price_history",
+    "chart_sentiment_breakdown",
+    "chart_ml_benchmark",
+    "init_app_state",
+    "render_filter_bar",
     "render_kpi_strip",
-    "render_price_drop_feed",
-    "render_product_card",
-    "render_product_detail_view",
+    "render_catalog",
+    "render_market_insights",
+    "render_product_detail",
+    "render_ml_view",
 ]

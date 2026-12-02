@@ -1,84 +1,133 @@
 """
 matcher.py — Cross-competitor product matching engine (Flipkart vs Amazon).
 
-Matches products between Flipkart and Amazon using:
-  1. Brand extraction & strict compatibility check
-  2. Hardware specification extraction (RAM, SSD, Processor/CPU, Screen size)
-  3. Token overlap similarity on model/series names
-  4. Keeps ONLY products that are found on BOTH competitor platforms.
-
-Usage:
-    python matcher.py --category laptops
+Matches products across Flipkart and Amazon using brand validation,
+hardware/appliance specification extraction, and optimal greedy bipartite
+scoring on normalized title tokens.
 """
 
+import argparse
+import logging
 import os
 import re
-import logging
-import argparse
-import pandas as pd
-import numpy as np
 
-# Supported major brands for cross-platform identification
+import pandas as pd
+
 KNOWN_BRANDS = [
     "apple", "samsung", "lenovo", "asus", "hp", "dell", "acer", "msi",
     "motorola", "realme", "xiaomi", "redmi", "oneplus", "vivo", "oppo", "poco",
     "whirlpool", "lg", "ifb", "haier", "bosch", "godrej", "philips",
-    "primebook", "infinix", "honor", "iqoo"
+    "primebook", "infinix", "honor", "iqoo", "voltas", "daikin", "sony",
+    "google", "nothing", "cmf", "panasonic", "hitachi", "carrier", "midea",
+    "havells", "bajaj", "crompton", "kent", "aquaguard", "eureka", "dyson",
+    "thomson", "tcl", "hisense", "nokia", "lava", "tecno", "chuwi",
+    "avita", "zebronics", "gigabyte", "marq",
+]
+
+BRAND_ALIASES = {
+    "iphone": "apple",
+    "ipad": "apple",
+    "macbook": "apple",
+    "galaxy": "samsung",
+    "moto": "motorola",
+    "pixel": "google",
+}
+
+UNIFIED_COLUMNS = [
+    "matched_id", "product_id", "category", "product_name",
+    "source", "price", "mrp", "discount", "rating", "url", "scraped_at",
 ]
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
 
 def clean_text(text: str) -> str:
-    """Normalize text by lowercasing and stripping punctuation/noise."""
+    """Normalize product title by lowercasing and stripping boilerplate noise."""
     if not isinstance(text, str):
         return ""
     text = text.lower()
-    # Normalize common abbreviations
-    text = re.sub(r"\b(intel|amd|nvidia|graphics|laptop|notebook|thin and light|smartchoice)\b", " ", text)
-    text = re.sub(r"[^\w\s\.]", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    text = re.sub(
+        r"\b(intel|amd|nvidia|graphics|laptop|notebook|thin and light|smartchoice|with|for|in|and)\b",
+        " ",
+        text,
+    )
+    text = re.sub(r"[^\w\s.]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def extract_brand(title: str) -> str:
-    """Detect brand name from title."""
-    title_lower = str(title).lower()
+    """Detect canonical lowercase brand name from product title."""
+    if not isinstance(title, str) or not title.strip():
+        return "unknown"
+    title_lower = title.lower()
     for brand in KNOWN_BRANDS:
-        if re.search(rf"\b{brand}\b", title_lower):
+        if re.search(rf"\b{re.escape(brand)}\b", title_lower):
             return brand
-    # Fallback to first word if no known brand matches
-    words = title_lower.split()
+    for alias, canonical in BRAND_ALIASES.items():
+        if re.search(rf"\b{re.escape(alias)}\b", title_lower):
+            return canonical
+    words = re.findall(r"[a-z]{2,}", title_lower)
     return words[0] if words else "unknown"
 
 
 def extract_specs(title: str) -> dict:
-    """Extract key hardware specifications from title."""
+    """Extract key hardware and home-appliance specifications from a product title."""
     t = str(title).lower()
     specs = {}
 
-    # RAM (e.g. 8gb, 16 gb, 32gb)
-    ram = re.search(r"\b(4|8|12|16|24|32|64)\s*(?:gb|g)\s*(?:ddr\d|lpddr\d|ram)?\b", t)
+    # Storage first (1tb/2tb/4tb or 32/64/128/256/512 gb)
+    tb = re.search(r"\b([124])\s*(?:tb|t)\b", t)
+    storage_gb = re.search(r"\b(32|64|128|256|512)\s*(?:gb|g)\b", t)
+    if tb:
+        specs["storage"] = f"{tb.group(1)}tb"
+    elif storage_gb:
+        specs["storage"] = f"{storage_gb.group(1)}gb"
+
+    # Explicit RAM (paired with ddr/ram or followed by '/<storage>')
+    ram = re.search(
+        r"\b(4|6|8|12|16|24|32|48|64)\s*(?:gb|g)\s*(?:ddr\d\w*|lpddr\d\w*|ram)\b", t
+    ) or re.search(
+        r"\b(4|6|8|12|16|24|32)\s*(?:gb|g)\s*/\s*(?:32|64|128|256|512|[124]\s*tb)", t
+    )
     if ram:
         specs["ram"] = f"{ram.group(1)}gb"
 
-    # Storage (e.g. 128gb, 256gb, 512gb, 1tb, 2tb)
-    storage = re.search(r"\b(128|256|512)\s*(?:gb|g)\b", t)
-    tb = re.search(r"\b(1|2)\s*(?:tb|t)\b", t)
-    if tb:
-        specs["storage"] = f"{tb.group(1)}tb"
-    elif storage:
-        specs["storage"] = f"{storage.group(1)}gb"
-
-    # Processor series (e.g. i3, i5, i7, i9, ryzen 3, ryzen 5, ryzen 7, celeron, pentium, m1, m2, m3)
-    cpu = re.search(r"\b(i3|i5|i7|i9|core\s*3|core\s*5|core\s*7|ryzen\s*[3579]|celeron|pentium|m1|m2|m3|kompanio|snapdragon)\b", t)
+    # Processor family & model
+    cpu = re.search(
+        r"\b(i3|i5|i7|i9|core\s*[3579]|core\s*ultra\s*[579]|ryzen\s*[3579]|"
+        r"celeron|pentium|m[1-4]|kompanio|snapdragon)\b",
+        t,
+    )
     if cpu:
-        specs["cpu"] = cpu.group(1).replace(" ", "")
+        specs["cpu"] = re.sub(r"\s+", "", cpu.group(1))
 
-    # Processor model number (e.g. 1215u, 7520u, 7320u, 1334u, 13420h, n4500, n4020)
-    cpu_model = re.search(r"\b(1\d{3}[a-z]|7\d{3}[a-z]|n\d{4}|5\d{3}[a-z])\b", t)
+    cpu_model = re.search(r"\b([157]\d{3}[a-z]|n\d{3,4}|[12]\d{2}[uhv])\b", t)
     if cpu_model:
         specs["cpu_model"] = cpu_model.group(1)
+
+    # Home-appliance specs
+    cap_kg = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:kg)\b", t)
+    cap_l = re.search(r"\b(\d{2,4})\s*(?:l|litres?|liters?)\b", t)
+    cap_ton = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:ton)\b", t)
+    if cap_kg:
+        specs["capacity"] = f"{cap_kg.group(1)}kg"
+    elif cap_l:
+        specs["capacity"] = f"{cap_l.group(1)}l"
+    elif cap_ton:
+        specs["capacity"] = f"{cap_ton.group(1)}ton"
+
+    star = re.search(r"\b([1-5])\s*star\b", t)
+    if star:
+        specs["star"] = f"{star.group(1)}star"
+
+    appliance_type = re.search(
+        r"\b(front load|top load|semi automatic|fully automatic|"
+        r"single door|double door|triple door|side by side|"
+        r"split|window|convection|solo|grill)\b",
+        t,
+    )
+    if appliance_type:
+        specs["appliance_type"] = appliance_type.group(1)
 
     return specs
 
@@ -87,136 +136,129 @@ def compute_match_score(title_a: str, title_b: str) -> float:
     """Compute matching confidence between two product titles (0.0 to 1.0)."""
     brand_a = extract_brand(title_a)
     brand_b = extract_brand(title_b)
-
-    # Hard gate: Brands must match if known
     if brand_a != "unknown" and brand_b != "unknown" and brand_a != brand_b:
         return 0.0
 
     specs_a = extract_specs(title_a)
     specs_b = extract_specs(title_b)
 
-    # If both specify CPU model (e.g. 7320u vs 1215u) and they differ, reject
-    if "cpu_model" in specs_a and "cpu_model" in specs_b:
-        if specs_a["cpu_model"] != specs_b["cpu_model"]:
+    # Hard gates on incompatible specifications
+    for key in ("cpu_model", "cpu", "capacity", "appliance_type"):
+        if key in specs_a and key in specs_b and specs_a[key] != specs_b[key]:
             return 0.0
 
-    # If both specify CPU family (e.g. i3 vs i5) and they differ, reject
-    if "cpu" in specs_a and "cpu" in specs_b:
-        if specs_a["cpu"] != specs_b["cpu"]:
-            return 0.0
-
-    # If both specify storage and they differ, penalize heavily
-    if "storage" in specs_a and "storage" in specs_b:
-        if specs_a["storage"] != specs_b["storage"]:
+    for key in ("storage", "ram", "star"):
+        if key in specs_a and key in specs_b and specs_a[key] != specs_b[key]:
             return 0.2
 
-    # If both specify RAM and they differ, penalize heavily
-    if "ram" in specs_a and "ram" in specs_b:
-        if specs_a["ram"] != specs_b["ram"]:
-            return 0.2
-
-    # Token overlap calculation
     tokens_a = set(clean_text(title_a).split())
     tokens_b = set(clean_text(title_b).split())
-
     if not tokens_a or not tokens_b:
         return 0.0
 
-    intersection = tokens_a.intersection(tokens_b)
-    # Dice coefficient
-    score = (2.0 * len(intersection)) / (len(tokens_a) + len(tokens_b))
+    score = (2.0 * len(tokens_a & tokens_b)) / (len(tokens_a) + len(tokens_b))
 
-    # Bonus if key specs matched
     if specs_a.get("cpu_model") and specs_a.get("cpu_model") == specs_b.get("cpu_model"):
         score = min(1.0, score + 0.3)
     if specs_a.get("cpu") and specs_a.get("cpu") == specs_b.get("cpu"):
         score = min(1.0, score + 0.15)
     if specs_a.get("storage") and specs_a.get("storage") == specs_b.get("storage"):
         score = min(1.0, score + 0.1)
+    if specs_a.get("capacity") and specs_a.get("capacity") == specs_b.get("capacity"):
+        score = min(1.0, score + 0.15)
 
     return score
 
 
-def match_competitors(flipkart_df: pd.DataFrame, amazon_df: pd.DataFrame, min_threshold: float = 0.50) -> pd.DataFrame:
-    """Pair Flipkart and Amazon products. Keep ONLY products present in BOTH.
+def _normalize_row(row: dict, source: str, matched_id: str) -> dict:
+    """Normalize a product dict to the unified dataset schema."""
+    return {
+        "matched_id": matched_id,
+        "product_id": row.get("product_id") or row.get("productid"),
+        "category": row.get("category"),
+        "product_name": row.get("product_name") or row.get("mobilename") or "",
+        "source": source,
+        "price": row.get("price") if "price" in row else row.get("sellingprice"),
+        "mrp": row.get("mrp"),
+        "discount": row.get("discount") if "discount" in row else row.get("discountoffering"),
+        "rating": row.get("rating"),
+        "url": row.get("url"),
+        "scraped_at": row.get("scraped_at"),
+    }
 
-    Returns:
-        pd.DataFrame: Combined DataFrame containing matched Flipkart and Amazon rows,
-                      unified by a common 'matched_id' and 'product_name'.
-    """
+
+def match_competitors(
+    flipkart_df: pd.DataFrame,
+    amazon_df: pd.DataFrame,
+    min_threshold: float = 0.50,
+) -> pd.DataFrame:
+    """Pair Flipkart and Amazon products using best-score 1-to-1 matching."""
     if flipkart_df.empty or amazon_df.empty:
         logging.warning("One or both competitor datasets are empty. Cannot perform cross-matching.")
-        return pd.DataFrame()
+        return pd.DataFrame(columns=UNIFIED_COLUMNS)
 
-    matched_pairs = []
-    used_amazon_idx = set()
+    fk_records = flipkart_df.to_dict("records")
+    az_records = amazon_df.to_dict("records")
 
-    for fk_idx, fk_row in flipkart_df.iterrows():
-        fk_title = fk_row.get("mobilename") or fk_row.get("product_name") or ""
-        best_score = 0.0
-        best_az_idx = None
-
-        for az_idx, az_row in amazon_df.iterrows():
-            if az_idx in used_amazon_idx:
-                continue
-
-            az_title = az_row.get("mobilename") or az_row.get("product_name") or ""
+    candidates = []
+    for i, fk_row in enumerate(fk_records):
+        fk_title = str(fk_row.get("product_name") or fk_row.get("mobilename") or "")
+        for j, az_row in enumerate(az_records):
+            az_title = str(az_row.get("product_name") or az_row.get("mobilename") or "")
             score = compute_match_score(fk_title, az_title)
+            if score >= min_threshold:
+                candidates.append((score, i, j))
 
-            if score > best_score:
-                best_score = score
-                best_az_idx = az_idx
+    candidates.sort(key=lambda item: item[0], reverse=True)
 
-        if best_score >= min_threshold and best_az_idx is not None:
-            used_amazon_idx.add(best_az_idx)
-            az_row = amazon_df.loc[best_az_idx]
+    used_fk = set()
+    used_az = set()
+    matched_rows = []
+    pair_num = 0
 
-            matched_id = f"MATCH_{len(matched_pairs) + 1:04d}"
-            # Choose a clean canonical display name (shortest or most descriptive)
-            canonical_name = fk_title if len(fk_title) < len(az_row.get("mobilename", "")) else az_row.get("mobilename", fk_title)
+    for _score, i, j in candidates:
+        if i in used_fk or j in used_az:
+            continue
+        used_fk.add(i)
+        used_az.add(j)
+        pair_num += 1
+        matched_id = f"MATCH_{pair_num:04d}"
+        matched_rows.append(_normalize_row(fk_records[i], "flipkart", matched_id))
+        matched_rows.append(_normalize_row(az_records[j], "amazon", matched_id))
 
-            fk_copy = fk_row.to_dict()
-            fk_copy["matched_id"] = matched_id
-            fk_copy["canonical_name"] = canonical_name
-            fk_copy["mobilename"] = canonical_name
-            fk_copy["source"] = "flipkart"
+    if not matched_rows:
+        logging.warning(
+            f"No matching products found between Flipkart ({len(fk_records)}) "
+            f"and Amazon ({len(az_records)}) at threshold {min_threshold}."
+        )
+        return pd.DataFrame(columns=UNIFIED_COLUMNS)
 
-            az_copy = az_row.to_dict()
-            az_copy["matched_id"] = matched_id
-            az_copy["canonical_name"] = canonical_name
-            az_copy["mobilename"] = canonical_name
-            az_copy["source"] = "amazon"
-
-            matched_pairs.extend([fk_copy, az_copy])
-
-    if not matched_pairs:
-        logging.warning(f"No matching products found between Flipkart ({len(flipkart_df)}) and Amazon ({len(amazon_df)}) at threshold {min_threshold}.")
-        return pd.DataFrame()
-
-    matched_df = pd.DataFrame(matched_pairs)
-    logging.info(f"✅ Successfully matched {len(matched_df) // 2} identical products across Flipkart & Amazon!")
+    matched_df = pd.DataFrame(matched_rows, columns=UNIFIED_COLUMNS)
+    logging.info(f"Matched {pair_num} products across Flipkart & Amazon.")
     return matched_df
 
 
-def filter_and_save_matched(category: str, output_dir: str = "data", data_dir: str = "data") -> pd.DataFrame:
-    """Load scraped Flipkart and Amazon files, match them, and save matched-only dataset."""
-    fk_file = os.path.join(output_dir, f"{category}_products.csv")
+def filter_and_save_matched(
+    category: str, output_dir: str = "data", data_dir: str = "data"
+) -> pd.DataFrame:
+    """Load scraped Flipkart and Amazon CSVs, match them, and save matched dataset."""
+    fk_file = os.path.join(output_dir, f"{category}_flipkart_products.csv")
+    if not os.path.exists(fk_file):
+        fk_file = os.path.join(output_dir, f"{category}_products.csv")
     az_file = os.path.join(output_dir, f"{category}_amazon_products.csv")
 
     if not os.path.exists(fk_file) or not os.path.exists(az_file):
         logging.warning(f"Missing competitor files for '{category}' ({fk_file} or {az_file}).")
-        return pd.DataFrame()
+        return pd.DataFrame(columns=UNIFIED_COLUMNS)
 
     fk_df = pd.read_csv(fk_file)
     az_df = pd.read_csv(az_file)
-
     matched_df = match_competitors(fk_df, az_df)
     if not matched_df.empty:
-        out_path = os.path.join(data_dir, f"{category}_matched_products.csv")
         os.makedirs(data_dir, exist_ok=True)
+        out_path = os.path.join(data_dir, f"{category}_matched_products.csv")
         matched_df.to_csv(out_path, index=False, encoding="utf-8-sig")
         logging.info(f"Saved matched dual-competitor products: {out_path}")
-
     return matched_df
 
 

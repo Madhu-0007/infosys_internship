@@ -1,618 +1,593 @@
 """
-product.py — Multi-category Flipkart scraper with anti-bot hardening.
+product.py — Lean multi-category e-commerce scraper (Flipkart & Amazon).
 
-Supports scraping product listings and reviews for any category defined
-in config/categories.py. Uses undetected-chromedriver to reduce bot
-detection, randomized delays, rotating User-Agents, and retry logic.
+Uses curl_cffi (with requests fallback) and BeautifulSoup4 to scrape real
+product listings, respects anti-bot/CAPTCHA/PoW gates immediately, and stores
+results using the unified schema in data/{category}_matched_products.csv and
+data/price_history.csv.
 
 Usage:
-    python product.py --category mobiles
-    python product.py --category laptops
-    python product.py --all
-
-Data is saved to data/ (per-category CSVs) and appended to
-data/price_history.csv for time-series tracking.
-
-NOTE: This is a best-effort free anti-bot approach. If Flipkart blocking
-persists, proxy rotation may be needed (not implemented — see README).
+    python product.py --category mobiles --pages 2
+    python product.py --all --pages 2
 """
 
-import os
-import re
-import time
-import random
-import logging
 import argparse
 from datetime import datetime
+import logging
+import os
+import random
+import re
+import time
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, quote_plus, urlencode, urlparse, urlunparse
 
-import pandas as pd
 from bs4 import BeautifulSoup
+import numpy as np
+import pandas as pd
 
-# Try undetected-chromedriver first, fall back to regular Selenium
 try:
-    import undetected_chromedriver as uc
-    USE_UNDETECTED = True
+    from curl_cffi import requests as http_requests
+    USE_CURL_CFFI = True
 except ImportError:
-    from selenium import webdriver
-    from selenium.webdriver.chrome.service import Service as ChromeService
-    from webdriver_manager.chrome import ChromeDriverManager
-    USE_UNDETECTED = False
-    logging.warning(
-        "undetected-chromedriver not installed — falling back to plain Selenium. "
-        "Install it with: pip install undetected-chromedriver"
-    )
+    import requests as http_requests
+    USE_CURL_CFFI = False
 
-from config.categories import CATEGORIES, DEFAULT_LISTING_PAGES, DEFAULT_REVIEW_PAGES, DEFAULT_OUTPUT_DIR
+from config.categories import CATEGORIES, DEFAULT_LISTING_PAGES, DEFAULT_OUTPUT_DIR
+import matcher
 
-# ------------------------------
-# CONFIG
-# ------------------------------
-LISTING_PAGES = int(os.getenv("LISTING_PAGES", DEFAULT_LISTING_PAGES))
-REVIEW_PAGES = int(os.getenv("REVIEW_PAGES", DEFAULT_REVIEW_PAGES))
-OUTPUT_DIR = os.getenv("OUTPUT_DIR", DEFAULT_OUTPUT_DIR)
-PRICE_HISTORY_FILE = os.path.join("data", "price_history.csv")
-
-# Min/max random delay between page loads (seconds)
-MIN_DELAY = 2
-MAX_DELAY = 6
-
-# Max retries per page load before giving up
-MAX_RETRIES = 3
-
-# Rotating User-Agent strings to reduce fingerprinting
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15",
-]
-
-# Ensure output folders exist
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-os.makedirs("data", exist_ok=True)
-
-# ------------------------------
-# Logging setup
-# ------------------------------
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
-# ------------------------------
-# Helpers
-# ------------------------------
-def random_delay():
-    """Sleep for a random duration to mimic human browsing."""
-    delay = random.uniform(MIN_DELAY, MAX_DELAY)
-    time.sleep(delay)
+OUTPUT_DIR = os.getenv("OUTPUT_DIR", DEFAULT_OUTPUT_DIR)
+PRICE_HISTORY_FILE = os.path.join(OUTPUT_DIR, "price_history.csv")
+
+UNIFIED_COLUMNS = matcher.UNIFIED_COLUMNS
+PRICE_HISTORY_COLUMNS = [
+    "product_id", "category", "product_name", "source",
+    "price", "mrp", "discount", "rating", "url", "scraped_at",
+]
+
+MIN_DELAY = 1.2
+MAX_DELAY = 2.8
+MAX_RETRIES = 2
+
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-IN,en;q=0.9",
+}
+
+ACCESSORY_KEYWORDS = (
+    "back cover", "flip cover", "phone case", "mobile cover", "tempered glass",
+    "screen guard", "screen protector", "usb cable", "data cable", "charging cable",
+    "charger adapter", "power bank", "earphones", "headphone", "laptop bag",
+    "backpack", "laptop sleeve", "laptop stand", "cooling pad", "keyboard cover",
+    "mouse pad", "remote control", "ac cover", "washing machine cover",
+    "fridge cover", "refrigerator cover", "stabilizer", "wall mount", "stand only",
+    "filter cartridge", "descaler", "dust bag", "spare part", "extension board",
+)
+
+ANTI_BOT_MARKERS = (
+    "bm-verify",
+    "/_sec/verify",
+    "triggerinterstitialchallenge",
+    "validatecaptcha",
+    "enter the characters you see",
+    "robot check",
+    "verify you are human",
+    "cf-turnstile",
+)
 
 
-def clean_price(txt):
-    """Extract digits from price string."""
-    return re.sub(r"[^\d]", "", txt) if txt else None
+def random_delay() -> None:
+    """Sleep briefly between requests to avoid hammering target servers."""
+    time.sleep(random.uniform(MIN_DELAY, MAX_DELAY))
 
 
-def make_soup(html):
-    """Parse HTML with lxml if available, falling back to standard html.parser."""
+def make_soup(html: str) -> BeautifulSoup:
+    """Parse HTML using lxml when installed, falling back to html.parser."""
     try:
         return BeautifulSoup(html, "lxml")
     except Exception:
         return BeautifulSoup(html, "html.parser")
 
 
-def create_driver():
-    """Create a browser driver with anti-bot settings."""
-    user_agent = random.choice(USER_AGENTS)
-
-    if USE_UNDETECTED:
-        options = uc.ChromeOptions()
-        options.add_argument("--headless=new")
-        options.add_argument("--disable-gpu")
-        options.add_argument("--no-sandbox")
-        options.add_argument("--disable-dev-shm-usage")
-        options.add_argument(f"--user-agent={user_agent}")
-        driver = uc.Chrome(options=options)
-    else:
-        options = webdriver.ChromeOptions()
-        options.add_argument("--headless=new")
-        options.add_argument("--disable-gpu")
-        options.add_argument("--no-sandbox")
-        options.add_argument("--disable-dev-shm-usage")
-        options.add_argument(f"--user-agent={user_agent}")
-        options.add_experimental_option('excludeSwitches', ['enable-logging'])
-        # Selenium 4.6+ automatically matches the installed Chrome browser version (e.g. Chrome 152)
-        try:
-            driver = webdriver.Chrome(options=options)
-        except Exception as err:
-            logging.info(f"Built-in Selenium driver resolution failed ({err}), trying ChromeDriverManager...")
-            driver = webdriver.Chrome(
-                service=ChromeService(ChromeDriverManager().install()),
-                options=options
-            )
-
-    return driver
+def clean_price(txt: Optional[str]) -> float:
+    """Parse currency text like '₹44,990.00' into float, or np.nan if invalid."""
+    if not txt or not isinstance(txt, str):
+        return np.nan
+    match = re.search(r"₹?\s*([\d,]+(?:\.\d{1,2})?)", txt)
+    if not match:
+        return np.nan
+    try:
+        val = float(match.group(1).replace(",", ""))
+        return round(val, 2) if val > 0 else np.nan
+    except ValueError:
+        return np.nan
 
 
-def load_page_with_retry(driver, url, max_retries=MAX_RETRIES):
-    """Load a page with exponential backoff retries."""
-    for attempt in range(1, max_retries + 1):
-        try:
-            driver.get(url)
-            random_delay()
-            return True
-        except WebDriverException as e:
-            wait_time = 2 ** attempt + random.uniform(0, 1)
-            logging.warning(
-                f"Page load failed (attempt {attempt}/{max_retries}): {e}. "
-                f"Retrying in {wait_time:.1f}s..."
-            )
-            time.sleep(wait_time)
-    logging.error(f"Failed to load {url} after {max_retries} attempts.")
+def parse_rating(txt: Optional[str]) -> float:
+    """Parse rating string like '4.4' into float in (0.5, 5.0], else np.nan."""
+    if not txt or not isinstance(txt, str):
+        return np.nan
+    match = re.search(r"(\d+(?:\.\d+)?)", txt)
+    if not match:
+        return np.nan
+    try:
+        val = float(match.group(1))
+        return round(val, 1) if 0.5 <= val <= 5.0 else np.nan
+    except ValueError:
+        return np.nan
+
+
+def parse_discount(txt: Optional[str], price: float, mrp: float) -> float:
+    """Parse discount percentage from text or derive from MRP and selling price."""
+    if txt and isinstance(txt, str):
+        match = re.search(r"(\d+(?:\.\d+)?)\s*%", txt)
+        if match:
+            val = float(match.group(1))
+            if 0 <= val < 100:
+                return round(val, 1)
+    if pd.notna(mrp) and pd.notna(price) and mrp > price > 0:
+        return round((mrp - price) / mrp * 100.0, 1)
+    return 0.0 if pd.notna(price) else np.nan
+
+
+def clean_flipkart_url(href: Optional[str]) -> Optional[str]:
+    """Normalize Flipkart URL to canonical product path keeping only pid parameter."""
+    if not href:
+        return None
+    full = f"https://www.flipkart.com{href}" if href.startswith("/") else href
+    parsed = urlparse(full)
+    qs = parse_qs(parsed.query)
+    clean_query = urlencode({"pid": qs["pid"][0]}) if "pid" in qs else ""
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", clean_query, ""))
+
+
+def is_blocked_response(status_code: int, html: str, has_cards: bool = False) -> bool:
+    """Detect HTTP rate limits, CAPTCHAs, or anti-bot PoW gates."""
+    if status_code in (403, 429, 503):
+        return True
+    html_lower = (html or "").lower()
+    if any(marker in html_lower for marker in ANTI_BOT_MARKERS):
+        return True
+    if not has_cards and any(m in html_lower for m in ("g-recaptcha", "hcaptcha")):
+        return True
     return False
 
 
-def save_csv(df_new, path, subset_cols):
-    """Append to CSV if exists, drop duplicates."""
-    if os.path.exists(path):
-        df_old = pd.read_csv(path)
-        df = pd.concat([df_old, df_new], ignore_index=True)
-    else:
-        df = df_new
-    if subset_cols:
-        df = df.drop_duplicates(subset=subset_cols, keep="last")
-    df.to_csv(path, index=False, encoding="utf-8-sig")
-    logging.info(f"Saved {len(df_new)} new rows (total {len(df)}) → {path}")
+def _is_relevant_product(title: str, price: float, category: str) -> bool:
+    """Filter out cheap accessories and out-of-category noise."""
+    if not title or pd.isna(price):
+        return False
+    min_price = CATEGORIES.get(category, {}).get("min_price", 0)
+    if price < min_price:
+        return False
+    t_lower = title.lower()
+    if any(kw in t_lower for kw in ACCESSORY_KEYWORDS):
+        return False
+    if category == "home_appliances" and any(
+        w in t_lower for w in ("5g smartphone", "iphone", "macbook", "gaming laptop")
+    ):
+        return False
+    return True
 
 
-def append_price_history(df_new):
-    """Append new rows to the price_history.csv (never overwrites)."""
-    if df_new.empty:
-        return
-    header = not os.path.exists(PRICE_HISTORY_FILE)
-    df_new.to_csv(PRICE_HISTORY_FILE, mode="a", header=header, index=False, encoding="utf-8-sig")
-    logging.info(f"Appended {len(df_new)} rows to {PRICE_HISTORY_FILE}")
+def _create_session():
+    """Create HTTP session using curl_cffi Chrome impersonation or requests."""
+    if USE_CURL_CFFI:
+        return http_requests.Session(impersonate="chrome")
+    session = http_requests.Session()
+    session.headers.update(DEFAULT_HEADERS)
+    return session
 
 
-# ------------------------------
-# Core scraping functions
-# ------------------------------
-def scrape_listings(driver, category, pages=LISTING_PAGES):
-    """Scrape product listings for a given category.
-
-    Returns:
-        tuple: (product_rows list, product_links set)
-    """
-    config = CATEGORIES[category]
-    url_template = config["search_url_template"]
-    sel = config["listing_selectors"]
-    scraped_at = datetime.utcnow().isoformat()
-
-    product_rows = []
-    product_links = set()
-
-    for page in range(1, pages + 1):
-        logging.info(f"[{category}] Scraping Flipkart listing page {page}")
-        url = url_template.format(page)
-
-        if not load_page_with_retry(driver, url):
-            logging.warning(f"[{category}] Skipping page {page} after retries failed.")
-            continue
-
-        soup = make_soup(driver.page_source)
-        # Try configured selector first
-        products = soup.find_all(sel["product_container"]["tag"],
-                                 sel["product_container"]["attrs"])
-        # Fallback 1: any div with data-id (Flipkart standard product card)
-        if not products:
-            products = soup.find_all("div", attrs={"data-id": True})
-        # Fallback 2: common legacy/alternate container classes
-        if not products:
-            products = soup.find_all("div", class_=re.compile(r"(tUxRFH|_75nlfW|cPHDOP|_1sdMkc|_4WELSP)"))
-
-        for p in products:
-            title_el = (p.find(sel["title"]["tag"], sel["title"]["attrs"]) or
-                        p.find(class_=re.compile(r"(RG5Slk|KzDlHZ|wjcEIp|_4rR01T|s1Q9rs)")) or
-                        p.find("a", attrs={"title": True}))
-            price_el = (p.find(sel["price"]["tag"], sel["price"]["attrs"]) or
-                        p.find(class_=re.compile(r"(hZ3P6w|Nx9bqj|_30jeq3|DeU9vF)")))
-            mrp_el = (p.find(sel["mrp"]["tag"], sel["mrp"]["attrs"]) or
-                      p.find(class_=re.compile(r"(kRYCnD|yRaY8j|_3I9_wc|gxR4EY)")))
-            discount_el = (p.find(sel["discount"]["tag"], sel["discount"]["attrs"]) or
-                           p.find(class_=re.compile(r"(HQe8jr|UkUFwK|_3Ay6Sb)")))
-            rating_el = (p.find(sel["rating"]["tag"], sel["rating"]["attrs"]) or
-                         p.find(class_=re.compile(r"(XQDdHH|_3LWZlK|Wphh3L)")))
-            link_el = (p.find(sel["link"]["tag"], sel["link"]["attrs"]) or
-                       p.find("a", href=re.compile(r"/p/")) or
-                       p.find("a", class_=re.compile(r"(k7wcnx|CGtC98|VJA3rP)")))
-
-            product_name = title_el.get_text(strip=True) if title_el else "Unknown"
-            price = clean_price(price_el.get_text()) if price_el else None
-            mrp_val = (mrp_el.get_text(strip=True).replace("₹", "").replace(",", "")
-                       if mrp_el else None)
-            discount = discount_el.get_text(strip=True) if discount_el else None
-            rating_val = rating_el.get_text(strip=True) if rating_el else None
-            url_val = ("https://www.flipkart.com" + link_el["href"]
-                       if link_el and link_el.get("href", "").startswith("/")
-                       else (link_el["href"] if link_el else None))
-
-            pid = p.get("data-id")
-            if not pid and url_val:
-                m = re.search(r"pid=([A-Za-z0-9]+)", url_val) or re.search(r"/p/itm([0-9a-z]+)", url_val)
-                pid = m.group(1) if m else None
-
-            if url_val:
-                product_links.add((pid, product_name, url_val))
-
-            product_rows.append({
-                "source": "flipkart",
-                "productid": pid,
-                "category": category,
-                "mobilename": product_name,
-                "sellingprice": price,
-                "mrp": mrp_val,
-                "discountoffering": discount,
-                "rating": rating_val,
-                "url": url_val,
-                "scraped_at": scraped_at,
-            })
-
-    # Sentinel check: if no products found, selectors likely broke
-    if len(product_rows) == 0:
-        logging.error(
-            f"[{category}] 0 products found across {pages} pages! "
-            f"Selectors likely stale. Check config/categories.py for category "
-            f"'{category}' — specifically the 'product_container' selector: "
-            f"{sel['product_container']}"
-        )
-
-    return product_rows, product_links
-
-
-def scrape_amazon_listings(driver, category, pages=LISTING_PAGES):
-    """Scrape product listings from Amazon.in for a given category.
-
-    Returns:
-        list: amazon_rows list of product dicts
-    """
-    config = CATEGORIES.get(category, {})
-    url_template = config.get(
-        "amazon_search_url_template",
-        f"https://www.amazon.in/s?k={category}&page={{}}"
-    )
-    scraped_at = datetime.utcnow().isoformat()
-    amazon_rows = []
-
-    for page in range(1, pages + 1):
-        logging.info(f"[{category}] Scraping Amazon listing page {page}")
-        url = url_template.format(page)
-
-        if not load_page_with_retry(driver, url):
-            logging.warning(f"[{category}] Skipping Amazon page {page} after retries failed.")
-            continue
-
-        soup = make_soup(driver.page_source)
-        cards = soup.find_all("div", attrs={"data-component-type": "s-search-result"})
-        if not cards:
-            cards = soup.find_all("div", attrs={"data-asin": True})
-
-        for c in cards:
-            asin = c.get("data-asin")
-            if not asin or asin.strip() == "":
-                continue
-
-            h2 = c.find("h2")
-            title_el = (h2.find("span") if h2 else None) or c.find("span", class_=re.compile(r"a-text-normal"))
-            product_name = title_el.get_text(strip=True) if title_el else None
-            if not product_name:
-                continue
-
-            price_el = c.find("span", class_="a-price-whole") or c.find("span", class_="a-price")
-            price = clean_price(price_el.get_text()) if price_el else None
-
-            mrp_el = c.find("span", class_=re.compile(r"a-text-price"))
-            mrp_val = clean_price(mrp_el.get_text()) if mrp_el else None
-
-            discount = None
-            if price and mrp_val:
-                try:
-                    p_val, m_val = float(price), float(mrp_val)
-                    if m_val > p_val > 0:
-                        discount = f"{int(round((m_val - p_val) / m_val * 100))}% off"
-                except Exception:
-                    pass
-
-            rating_el = c.find("span", class_="a-icon-alt")
-            rating_val = None
-            if rating_el:
-                m = re.search(r"([\d\.]+)\s*out of", rating_el.get_text(strip=True))
-                if m:
-                    rating_val = m.group(1)
-
-            link_el = (h2.find("a") if h2 else None) or c.find("a", class_=re.compile(r"a-link-normal"))
-            url_val = None
-            if link_el and link_el.get("href"):
-                href = link_el["href"]
-                url_val = "https://www.amazon.in" + href if href.startswith("/") else href
-
-            amazon_rows.append({
-                "source": "amazon",
-                "productid": asin,
-                "category": category,
-                "mobilename": product_name,
-                "sellingprice": price,
-                "mrp": mrp_val,
-                "discountoffering": discount,
-                "rating": rating_val,
-                "url": url_val,
-                "scraped_at": scraped_at,
-            })
-
-    logging.info(f"[{category}] Scraped {len(amazon_rows)} products from Amazon.")
-    return amazon_rows
-
-
-def scrape_reviews(driver, category, product_links):
-    """Scrape reviews for a set of product links.
-
-    Args:
-        driver: Selenium/UC driver
-        category: category name
-        product_links: set of (pid, name, url) tuples
-
-    Returns:
-        list: review row dicts
-    """
-    config = CATEGORIES[category]
-    rsel = config["review_selectors"]
-    review_rows = []
-
-    # Check top 15 products to balance coverage and speed
-    links_to_check = list(product_links)[:15]
-    logging.info(f"[{category}] Checking reviews for up to {len(links_to_check)} products...")
-
-    for pid, name, url in links_to_check:
-        if not url:
-            continue
+def fetch_page(session, url: str) -> Tuple[Optional[str], bool]:
+    """Fetch URL with retries. Returns (html, is_blocked)."""
+    for attempt in range(1, MAX_RETRIES + 1):
         try:
-            if not load_page_with_retry(driver, url):
-                continue
-
-            try:
-                WebDriverWait(driver, 4).until(
-                    EC.presence_of_element_located(
-                        (By.CLASS_NAME, rsel["page_loaded"])
-                    )
-                )
-            except TimeoutException:
-                pass
-
-            soup = make_soup(driver.page_source)
-            all_reviews_link = soup.find("a", href=re.compile(r"/product-reviews/"))
-
-            pages_to_scrape = []
-            if all_reviews_link:
-                reviews_base = "https://www.flipkart.com" + all_reviews_link["href"]
-                for rpage in range(1, REVIEW_PAGES + 1):
-                    pages_to_scrape.append(f"{reviews_base}&page={rpage}")
-
-            if pages_to_scrape:
-                logging.info(f"[{category}] Scraping reviews page for {name[:40]}")
-                for rurl in pages_to_scrape:
-                    if not load_page_with_retry(driver, rurl):
-                        break
-                    rsoup = make_soup(driver.page_source)
-                    _extract_reviews_from_soup(rsoup, rsel, pid, name, category, review_rows)
-                    random_delay()
-            else:
-                # Extract any reviews present directly on the product detail page
-                _extract_reviews_from_soup(soup, rsel, pid, name, category, review_rows)
-
-        except Exception as e:
-            logging.warning(f"[{category}] Error scraping reviews for {name}: {e}")
-
-    return review_rows
+            resp = session.get(url, timeout=20)
+            html = resp.text or ""
+            has_cards = ('data-id="' in html) or ("s-search-result" in html)
+            if is_blocked_response(resp.status_code, html, has_cards=has_cards):
+                return html, True
+            if resp.status_code == 200 and html:
+                return html, False
+            logging.warning(f"HTTP {resp.status_code} for {url}")
+        except Exception as err:
+            logging.warning(f"Request error (attempt {attempt}/{MAX_RETRIES}) for {url}: {err}")
+        if attempt < MAX_RETRIES:
+            time.sleep(1.5 * attempt)
+    return None, False
 
 
-def _extract_reviews_from_soup(soup, rsel, pid, name, category, review_rows):
-    """Helper to parse review cards from a BeautifulSoup document."""
-    containers = soup.find_all(
-        rsel["review_container"]["tag"],
-        rsel["review_container"]["attrs"]
+def _find_first(card, selector: dict, fallback_tag: Optional[str], fallback_pattern: str):
+    """Find element using primary selector config, falling back to regex class search."""
+    el = card.find(selector["tag"], selector["attrs"]) if selector else None
+    if el is not None:
+        return el
+    if fallback_tag:
+        return card.find(fallback_tag, class_=re.compile(fallback_pattern))
+    return card.find(class_=re.compile(fallback_pattern))
+
+
+def parse_flipkart_html(html: str, category: str, scraped_at: str) -> List[Dict]:
+    """Extract product dicts from a Flipkart search page HTML."""
+    sel = CATEGORIES[category]["listing_selectors"]
+    soup = make_soup(html)
+    cards = soup.find_all(
+        sel["product_container"]["tag"], sel["product_container"]["attrs"]
     )
-    if not containers:
-        containers = soup.find_all("div", class_=re.compile(r"(cPHDOP|_27M-PJ|EKF0-m)"))
+    if not cards:
+        cards = soup.find_all("div", attrs={"data-id": True})
 
-    for c in containers:
-        user = (c.find(rsel["user"]["tag"], rsel["user"]["attrs"]) or
-                c.find("p", class_=re.compile(r"(_2NsDsF|AwS1CA|_2sc7ZR)")))
-        rating = (c.find(rsel["rating"]["tag"], rsel["rating"]["attrs"]) or
-                  c.find("div", class_=re.compile(r"(_3LWZlK|XQDdHH)")))
-        text = (c.find(rsel["text"]["tag"], rsel["text"]["attrs"]) or
-                c.find("div", class_=re.compile(r"(ZmyHeo|_6K-7Co)")))
-        if not text and not rating:
+    rows = []
+    for card in cards:
+        title_el = (
+            _find_first(card, sel["title"], None, r"^(RG5Slk|KzDlHZ|_4rR01T|s1Q9rs)$")
+            or card.find("a", class_=re.compile(r"^(pIpigb|wjcEIp|VJA3rP)$"))
+            or card.find("a", attrs={"title": True})
+        )
+        if not title_el:
+            continue
+        title = (title_el.get("title") or title_el.get_text(" ", strip=True)).strip()
+
+        price_el = _find_first(card, sel["price"], None, r"^(hZ3P6w|Nx9bqj|_30jeq3)")
+        price = clean_price(price_el.get_text(" ", strip=True)) if price_el else np.nan
+        if not _is_relevant_product(title, price, category):
             continue
 
-        all_p = c.find_all(
-            rsel["date_paragraphs"]["tag"],
-            rsel["date_paragraphs"]["attrs"]
+        mrp_el = _find_first(card, sel["mrp"], None, r"^(kRYCnD|yRaY8j|_3I9_wc)")
+        mrp = clean_price(mrp_el.get_text(" ", strip=True)) if mrp_el else np.nan
+        if pd.notna(mrp) and mrp < price:
+            mrp = np.nan
+
+        disc_el = _find_first(card, sel["discount"], None, r"^(HQe8jr|UkUFwK|_3Ay6Sb)")
+        discount = parse_discount(disc_el.get_text(" ", strip=True) if disc_el else None, price, mrp)
+
+        rating_el = _find_first(card, sel["rating"], None, r"^(MKiFS6|CjyrHS|XQDdHH|_3LWZlK|Wphh3L)")
+        rating = parse_rating(rating_el.get_text(" ", strip=True) if rating_el else None)
+
+        link_el = (
+            _find_first(card, sel["link"], "a", r"^(k7wcnx|pIpigb|CGtC98|VJA3rP)$")
+            or card.find("a", href=re.compile(r"/p/"))
         )
-        date = all_p[-1].get_text(strip=True) if len(all_p) > 1 else ""
+        url_val = clean_flipkart_url(link_el.get("href")) if link_el and link_el.get("href") else None
 
-        review_rows.append({
-            "source": "flipkart",
-            "productid": pid,
+        pid = card.get("data-id")
+        if not pid and url_val:
+            pid_match = re.search(r"pid=([A-Za-z0-9]+)", url_val)
+            pid = pid_match.group(1) if pid_match else None
+        if not pid:
+            continue
+
+        rows.append({
+            "matched_id": f"FK_{pid}",
+            "product_id": pid,
             "category": category,
-            "mobilename": name,
-            "userid": (user.get_text(strip=True) if user else "Anonymous"),
-            "review": (text.get_text(strip=True).replace("READ MORE", "") if text else ""),
-            "rating": (rating.get_text(strip=True) if rating else None),
-            "reviewdate": date,
+            "product_name": title,
+            "source": "flipkart",
+            "price": price,
+            "mrp": mrp,
+            "discount": discount,
+            "rating": rating,
+            "url": url_val,
+            "scraped_at": scraped_at,
         })
+    return rows
 
 
-# ------------------------------
-# Main entry point
-# ------------------------------
-def main(category=None, all_categories=False, pages=None):
-    """Run the scraper for one or all categories across Flipkart and Amazon.
+def scrape_listings(
+    category: str, pages: int = DEFAULT_LISTING_PAGES, session=None
+) -> Tuple[List[Dict], bool]:
+    """Scrape Flipkart product listings across configured queries for a category."""
+    config = CATEGORIES[category]
+    queries = config.get("search_queries") or [category]
+    scraped_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    own_session = session is None
+    session = session or _create_session()
 
-    Args:
-        category: single category name (e.g. 'mobiles')
-        all_categories: if True, scrape all defined categories
-        pages: number of listing pages to scrape per competitor
-    """
-    pages_to_scrape_count = pages or LISTING_PAGES
-
-    if all_categories:
-        categories_to_scrape = list(CATEGORIES.keys())
-    elif category:
-        if category not in CATEGORIES:
-            logging.error(
-                f"Unknown category '{category}'. "
-                f"Available: {list(CATEGORIES.keys())}"
-            )
-            return
-        categories_to_scrape = [category]
-    else:
-        # Default to mobiles for backward compatibility
-        categories_to_scrape = ["mobiles"]
-
-    driver = create_driver()
+    seen_pids = set()
+    rows = []
+    blocked = False
 
     try:
-        for cat in categories_to_scrape:
-            logging.info(f"{'='*50}")
-            logging.info(f"Starting dual-competitor scrape for category: {cat} ({pages_to_scrape_count} pages)")
-            logging.info(f"{'='*50}")
+        for query in queries:
+            if blocked:
+                break
+            for page in range(1, pages + 1):
+                url = f"https://www.flipkart.com/search?q={quote_plus(query)}&page={page}"
+                logging.info(f"[{category}] Flipkart '{query}' page {page}")
+                html, is_blk = fetch_page(session, url)
+                if is_blk:
+                    logging.warning(f"[{category}] Flipkart anti-bot gate detected — stopping.")
+                    blocked = True
+                    break
+                if not html:
+                    continue
 
-            try:
-                # Step 1: Scrape Flipkart listings
-                fk_rows, product_links = scrape_listings(driver, cat, pages=pages_to_scrape_count)
-                fk_df = pd.DataFrame(fk_rows)
-                if not fk_df.empty:
-                    save_csv(
-                        fk_df,
-                        os.path.join(OUTPUT_DIR, f"{cat}_flipkart_products.csv"),
-                        ["productid", "scraped_at"]
-                    )
+                page_rows = parse_flipkart_html(html, category, scraped_at)
+                if not page_rows:
+                    break
+                for row in page_rows:
+                    if row["product_id"] not in seen_pids:
+                        seen_pids.add(row["product_id"])
+                        rows.append(row)
+                random_delay()
+    finally:
+        if own_session and hasattr(session, "close"):
+            session.close()
 
-                # Step 2: Scrape Amazon listings
-                az_rows = scrape_amazon_listings(driver, cat, pages=pages_to_scrape_count)
-                az_df = pd.DataFrame(az_rows)
-                if not az_df.empty:
-                    save_csv(
-                        az_df,
-                        os.path.join(OUTPUT_DIR, f"{cat}_amazon_products.csv"),
-                        ["productid", "scraped_at"]
-                    )
+    logging.info(f"[{category}] Scraped {len(rows)} unique Flipkart products.")
+    return rows, blocked
 
-                # Step 3: Match products across competitors (keep ONLY matching products)
-                import matcher
-                matched_df = pd.DataFrame()
-                if not fk_df.empty and not az_df.empty:
-                    logging.info(f"[{cat}] Matching {len(fk_df)} Flipkart items with {len(az_df)} Amazon items...")
-                    matched_df = matcher.match_competitors(fk_df, az_df)
 
-                if not matched_df.empty:
-                    logging.info(
-                        f"[{cat}] Retained ONLY {len(matched_df)} matched competitor rows "
-                        f"({len(matched_df) // 2} unique products present on BOTH Flipkart & Amazon)."
-                    )
-                    product_df = matched_df
-                else:
-                    logging.warning(
-                        f"[{cat}] No cross-platform matches found or one competitor was empty. "
-                        f"Defaulting to available listings."
-                    )
-                    product_df = fk_df if not fk_df.empty else az_df
+def parse_amazon_html(html: str, category: str, scraped_at: str) -> List[Dict]:
+    """Extract product dicts from an Amazon.in search page HTML."""
+    sel = CATEGORIES[category]["amazon_selectors"]
+    soup = make_soup(html)
+    cards = soup.find_all(
+        sel["product_container"]["tag"], sel["product_container"]["attrs"]
+    )
+    rows = []
 
-                if not product_df.empty:
-                    # Save matched/combined product listing CSV
-                    save_csv(
-                        product_df,
-                        os.path.join(OUTPUT_DIR, f"{cat}_products.csv"),
-                        ["productid", "scraped_at"]
-                    )
-                    # Backward compatibility for notification.py
-                    if cat == "mobiles":
-                        save_csv(
-                            product_df,
-                            os.path.join(OUTPUT_DIR, "mobile.csv"),
-                            ["productid", "scraped_at"]
-                        )
+    for card in cards:
+        asin = (card.get("data-asin") or "").strip()
+        if not asin:
+            continue
 
-                    # Append to price_history.csv (time-series tracking)
-                    history_cols = [
-                        c for c in ["productid", "category", "mobilename", "source",
-                                    "sellingprice", "mrp", "discountoffering",
-                                    "rating", "scraped_at"] if c in product_df.columns
-                    ]
-                    history_df = product_df[history_cols].rename(columns={
-                        "mobilename": "product_name",
-                        "sellingprice": "price",
-                        "discountoffering": "discount",
-                    })
-                    append_price_history(history_df)
+        h2 = card.find(sel["title"]["tag"], sel["title"]["attrs"])
+        title_el = (h2.find("span") if h2 else None) or card.find("span", class_=re.compile(r"a-text-normal"))
+        title = title_el.get_text(" ", strip=True) if title_el else ""
 
-                # Step 4: Scrape reviews (focused on matched Flipkart products)
-                if not matched_df.empty:
-                    matched_pids = set(matched_df[matched_df["source"] == "flipkart"]["productid"].dropna())
-                    filtered_links = {item for item in product_links if item[0] in matched_pids}
-                    if filtered_links:
-                        product_links = filtered_links
+        price_box = card.find(sel["price"]["tag"], sel["price"]["attrs"])
+        price_el = (price_box.find("span", class_="a-offscreen") if price_box else None) or card.find("span", class_="a-price-whole")
+        price = clean_price(price_el.get_text(" ", strip=True)) if price_el else np.nan
+        if not _is_relevant_product(title, price, category):
+            continue
 
-                review_rows = scrape_reviews(driver, cat, product_links)
-                review_df = pd.DataFrame(review_rows)
+        mrp_box = card.find(sel["mrp"]["tag"], sel["mrp"]["attrs"])
+        mrp_el = (mrp_box.find("span", class_="a-offscreen") if mrp_box else None) or mrp_box
+        mrp = clean_price(mrp_el.get_text(" ", strip=True)) if mrp_el else np.nan
+        if pd.notna(mrp) and mrp < price:
+            mrp = np.nan
 
-                if not review_df.empty:
-                    save_csv(
-                        review_df,
-                        os.path.join(OUTPUT_DIR, f"{cat}_reviews.csv"),
-                        ["productid", "userid", "review"]
-                    )
-                    if cat == "mobiles":
-                        save_csv(
-                            review_df,
-                            os.path.join(OUTPUT_DIR, "review.csv"),
-                            ["productid", "userid", "review"]
-                        )
+        discount = parse_discount(None, price, mrp)
 
-                logging.info(
-                    f"[{cat}] Scrape complete: {len(product_df)} products (matched across competitors), "
-                    f"{len(review_rows)} reviews"
+        rating_el = card.find(sel["rating"]["tag"], sel["rating"]["attrs"])
+        rating = parse_rating(rating_el.get_text(" ", strip=True) if rating_el else None)
+
+        link_el = (h2.find("a") if h2 else None) or card.find(sel["link"]["tag"], sel["link"]["attrs"])
+        href = link_el.get("href") if link_el else None
+        url_val = f"https://www.amazon.in{href}" if href and href.startswith("/") else href
+
+        rows.append({
+            "matched_id": f"AZ_{asin}",
+            "product_id": asin,
+            "category": category,
+            "product_name": title,
+            "source": "amazon",
+            "price": price,
+            "mrp": mrp,
+            "discount": discount,
+            "rating": rating,
+            "url": url_val,
+            "scraped_at": scraped_at,
+        })
+    return rows
+
+
+def scrape_amazon_listings(
+    category: str, pages: int = DEFAULT_LISTING_PAGES, session=None
+) -> Tuple[List[Dict], bool]:
+    """Scrape Amazon.in listings; immediately stops if an anti-bot/PoW gate appears."""
+    config = CATEGORIES[category]
+    url_template = config["amazon_search_url_template"]
+    scraped_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    own_session = session is None
+    session = session or _create_session()
+
+    rows = []
+    seen_asins = set()
+    blocked = False
+
+    try:
+        for page in range(1, pages + 1):
+            url = url_template.format(page)
+            logging.info(f"[{category}] Amazon page {page}")
+            html, is_blk = fetch_page(session, url)
+            if is_blk:
+                logging.warning(
+                    f"[{category}] Amazon anti-bot / PoW challenge detected — "
+                    "respecting block and stopping Amazon scraping."
                 )
-
-            except Exception as e:
-                logging.error(f"[{cat}] Category scrape failed — skipping. Error: {e}")
+                blocked = True
+                break
+            if not html:
                 continue
 
+            page_rows = parse_amazon_html(html, category, scraped_at)
+            if not page_rows:
+                break
+            for row in page_rows:
+                if row["product_id"] not in seen_asins:
+                    seen_asins.add(row["product_id"])
+                    rows.append(row)
+            random_delay()
     finally:
-        driver.quit()
-        logging.info("Browser closed.")
+        if own_session and hasattr(session, "close"):
+            session.close()
+
+    logging.info(f"[{category}] Scraped {len(rows)} unique Amazon products (blocked={blocked}).")
+    return rows, blocked
+
+
+def _prepare_df(rows: List[Dict]) -> pd.DataFrame:
+    """Create normalized DataFrame with unified column order and clean numeric types."""
+    if not rows:
+        return pd.DataFrame(columns=UNIFIED_COLUMNS)
+    df = pd.DataFrame(rows)
+    for col in UNIFIED_COLUMNS:
+        if col not in df.columns:
+            df[col] = np.nan
+    for num_col in ("price", "mrp", "discount", "rating"):
+        df[num_col] = pd.to_numeric(df[num_col], errors="coerce")
+    df.loc[df["rating"] <= 0, "rating"] = np.nan
+    return df[UNIFIED_COLUMNS]
+
+
+def _extract_pid_from_url(url: object) -> Optional[str]:
+    """Extract Flipkart pid query parameter from a product URL if present."""
+    if not isinstance(url, str):
+        return None
+    m = re.search(r"pid=([A-Za-z0-9]+)", url)
+    return m.group(1) if m else None
+
+
+def merge_matched_dataset(category: str, new_df: pd.DataFrame, output_dir: str = OUTPUT_DIR) -> pd.DataFrame:
+    """Merge new scraped products into data/{category}_matched_products.csv cleanly."""
+    os.makedirs(output_dir, exist_ok=True)
+    path = os.path.join(output_dir, f"{category}_matched_products.csv")
+
+    if os.path.exists(path):
+        existing = pd.read_csv(path)
+        for col in UNIFIED_COLUMNS:
+            if col not in existing.columns:
+                existing[col] = np.nan
+        existing = existing[UNIFIED_COLUMNS].copy()
+        for num_col in ("price", "mrp", "discount", "rating"):
+            existing[num_col] = pd.to_numeric(existing[num_col], errors="coerce")
+        existing.loc[existing["rating"] <= 0, "rating"] = np.nan
+
+        if not new_df.empty:
+            # Map existing (source, product_id), URL pid, and normalized name -> existing row info
+            id_map = {}
+            name_map = {}
+            for _, row in existing.iterrows():
+                src = str(row["source"])
+                pid = str(row["product_id"])
+                mid = row["matched_id"]
+                pname = str(row["product_name"]).strip().lower()
+                id_map[(src, pid)] = (pid, mid)
+                url_pid = _extract_pid_from_url(row.get("url"))
+                if url_pid:
+                    id_map[(src, url_pid)] = (pid, mid)
+                if pname:
+                    name_map[(src, pname)] = (pid, mid)
+
+            new_df = new_df.copy()
+            for idx, row in new_df.iterrows():
+                src = str(row["source"])
+                pid = str(row["product_id"])
+                pname = str(row["product_name"]).strip().lower()
+                match_info = id_map.get((src, pid)) or name_map.get((src, pname))
+                if match_info:
+                    orig_pid, orig_mid = match_info
+                    new_df.at[idx, "product_id"] = orig_pid
+                    if pd.notna(orig_mid):
+                        new_df.at[idx, "matched_id"] = orig_mid
+
+            combined = pd.concat([existing, new_df], ignore_index=True)
+            combined = combined.drop_duplicates(subset=["source", "product_id"], keep="last")
+        else:
+            combined = existing
+    else:
+        combined = new_df
+
+    combined = combined.dropna(subset=["price"])
+    combined[UNIFIED_COLUMNS].to_csv(path, index=False, encoding="utf-8-sig")
+    logging.info(f"[{category}] Saved {len(combined)} rows -> {path}")
+    return combined[UNIFIED_COLUMNS]
+
+
+def append_price_history(df_new: pd.DataFrame, history_path: str = PRICE_HISTORY_FILE) -> None:
+    """Safely align columns and append/deduplicate rows in data/price_history.csv."""
+    if df_new.empty:
+        return
+    os.makedirs(os.path.dirname(history_path), exist_ok=True)
+    aligned = df_new.copy()
+    for col in PRICE_HISTORY_COLUMNS:
+        if col not in aligned.columns:
+            aligned[col] = np.nan
+    aligned = aligned[PRICE_HISTORY_COLUMNS]
+
+    if os.path.exists(history_path):
+        old_df = pd.read_csv(history_path)
+        for col in PRICE_HISTORY_COLUMNS:
+            if col not in old_df.columns:
+                old_df[col] = np.nan
+        combined = pd.concat([old_df[PRICE_HISTORY_COLUMNS], aligned], ignore_index=True)
+    else:
+        combined = aligned
+
+    combined = combined.drop_duplicates(subset=["product_id", "source", "scraped_at"], keep="last")
+    combined.to_csv(history_path, index=False, encoding="utf-8-sig")
+    logging.info(f"Updated {history_path} ({len(combined)} total rows)")
+
+
+def main(category: Optional[str] = None, all_categories: bool = False, pages: Optional[int] = None) -> Dict[str, Dict]:
+    """Run live scraping across Flipkart & Amazon for one or all categories."""
+    pages_count = pages or DEFAULT_LISTING_PAGES
+    if all_categories:
+        categories = list(CATEGORIES.keys())
+    elif category:
+        if category not in CATEGORIES:
+            logging.error(f"Unknown category '{category}'. Available: {list(CATEGORIES.keys())}")
+            return {}
+        categories = [category]
+    else:
+        categories = ["mobiles"]
+
+    session = _create_session()
+    amazon_blocked_globally = False
+    summary = {}
+
+    try:
+        for cat in categories:
+            fk_rows, fk_blocked = scrape_listings(cat, pages=pages_count, session=session)
+            fk_df = _prepare_df(fk_rows)
+
+            if amazon_blocked_globally:
+                az_rows, az_blocked = [], True
+            else:
+                az_rows, az_blocked = scrape_amazon_listings(cat, pages=pages_count, session=session)
+                if az_blocked:
+                    amazon_blocked_globally = True
+            az_df = _prepare_df(az_rows)
+
+            matched_df = pd.DataFrame(columns=UNIFIED_COLUMNS)
+            if not fk_df.empty and not az_df.empty:
+                matched_df = matcher.match_competitors(fk_df, az_df)
+
+            if not matched_df.empty:
+                matched_fk_pids = set(matched_df[matched_df["source"] == "flipkart"]["product_id"])
+                solo_fk_df = fk_df[~fk_df["product_id"].isin(matched_fk_pids)]
+                combined_new = pd.concat([matched_df, solo_fk_df], ignore_index=True)
+            else:
+                combined_new = fk_df if not fk_df.empty else az_df
+
+            if not combined_new.empty:
+                merge_matched_dataset(cat, combined_new, output_dir=OUTPUT_DIR)
+                append_price_history(combined_new, history_path=PRICE_HISTORY_FILE)
+
+            summary[cat] = {
+                "flipkart_scraped": len(fk_df),
+                "amazon_scraped": len(az_df),
+                "flipkart_blocked": fk_blocked,
+                "amazon_blocked": az_blocked,
+            }
+    finally:
+        if hasattr(session, "close"):
+            session.close()
+
+    return summary
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Dual-competitor scraper (Flipkart & Amazon)"
-    )
-    parser.add_argument(
-        "--category", "-c",
-        type=str,
-        choices=list(CATEGORIES.keys()),
-        help="Category to scrape"
-    )
-    parser.add_argument(
-        "--all", "-a",
-        action="store_true",
-        dest="all_categories",
-        help="Scrape all configured categories"
-    )
-    parser.add_argument(
-        "--pages", "-p",
-        type=int,
-        default=LISTING_PAGES,
-        help="Number of pages to scrape per competitor (default: 5)"
-    )
+    parser = argparse.ArgumentParser(description="Dual-competitor scraper (Flipkart & Amazon)")
+    parser.add_argument("--category", "-c", type=str, choices=list(CATEGORIES.keys()))
+    parser.add_argument("--all", "-a", action="store_true", dest="all_categories")
+    parser.add_argument("--pages", "-p", type=int, default=DEFAULT_LISTING_PAGES)
     args = parser.parse_args()
-
     main(category=args.category, all_categories=args.all_categories, pages=args.pages)

@@ -452,5 +452,12 @@ def product_matches_query(
 
     corpus_expanded = f"{corpus_raw} {corpus_units} {' '.join(synonyms)}".lower()
     corpus_clean = re.sub(r"[^a-z0-9\s.]", " ", corpus_expanded)
+    corpus_words = set(corpus_clean.split())
 
-    return all(token in corpus_expanded or token in corpus_clean for token in tokens)
+    for token in tokens:
+        if token in corpus_words:
+            continue
+        if len(token) >= 3 and (token in corpus_clean or token in corpus_expanded):
+            continue
+        return False
+    return True

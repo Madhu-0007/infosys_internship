@@ -374,6 +374,7 @@ def _build_pipeline() -> Pipeline:
         ]
     )
     xgb = XGBRegressor(
+        objective="reg:absoluteerror",
         n_estimators=260,
         max_depth=4,
         learning_rate=0.05,
@@ -391,11 +392,43 @@ def _build_pipeline() -> Pipeline:
     ])
 
 
+def _compute_bucket_metrics(
+    y_true: np.ndarray,
+    xgb_pred: np.ndarray,
+    base_pred: np.ndarray,
+) -> List[Dict[str, Any]]:
+    """Compute Median APE, MAPE, and MAE across price tiers."""
+    buckets = [
+        ("< ₹15k", y_true < 15_000),
+        ("₹15k – ₹40k", (y_true >= 15_000) & (y_true < 40_000)),
+        ("₹40k – ₹80k", (y_true >= 40_000) & (y_true < 80_000)),
+        ("₹80k+", y_true >= 80_000),
+    ]
+    rows: List[Dict[str, Any]] = []
+    for label, mask in buckets:
+        n = int(mask.sum())
+        if n == 0:
+            continue
+        yb, xb, bb = y_true[mask], xgb_pred[mask], base_pred[mask]
+        x_ape = np.abs(yb - xb) / yb * 100.0
+        b_ape = np.abs(yb - bb) / yb * 100.0
+        rows.append({
+            "bucket": label,
+            "n": n,
+            "xgb_median_ape": round(float(np.median(x_ape)), 2),
+            "xgb_mape": round(float(np.mean(x_ape)), 2),
+            "xgb_mae": round(float(np.mean(np.abs(yb - xb))), 0),
+            "baseline_median_ape": round(float(np.median(b_ape)), 2),
+            "baseline_mape": round(float(np.mean(b_ape)), 2),
+        })
+    return rows
+
+
 def train_and_evaluate(
     data_dir: str = DATA_DIR,
     models_dir: str = MODELS_DIR,
 ) -> Dict[str, Any]:
-    """Cross-validate and fit the XGBoost price prediction model, persisting one artifact."""
+    """Cross-validate XGBoost (log1p target) vs Category+Brand median baseline, and persist."""
     df = load_training_data(data_dir=data_dir)
     X = extract_product_features(df)
     y = df["price"].values.astype(float)
@@ -406,10 +439,24 @@ def train_and_evaluate(
     n_splits = min(5, max(2, n_unique_models))
     cv_label = f"{n_splits}-Fold GroupKFold (by canonical model)"
 
+    cats = X["category"].values
+    brands = X["brand"].values
+
     gkf = GroupKFold(n_splits=n_splits)
     oof_preds = np.zeros(len(df), dtype=float)
+    base_oof = np.zeros(len(df), dtype=float)
+
     t0 = time.perf_counter()
     for tr_idx, va_idx in gkf.split(X, y, groups):
+        # Out-of-fold Category + Brand median baseline (fallback: category median -> global median)
+        tr_ref = pd.DataFrame({"cat": cats[tr_idx], "brand": brands[tr_idx], "y": y[tr_idx]})
+        cb_med = tr_ref.groupby(["cat", "brand"])["y"].median().to_dict()
+        c_med = tr_ref.groupby("cat")["y"].median().to_dict()
+        g_med = float(np.median(y[tr_idx]))
+        base_oof[va_idx] = [
+            cb_med.get((cats[i], brands[i]), c_med.get(cats[i], g_med)) for i in va_idx
+        ]
+
         fold_pipe = _build_pipeline()
         fold_pipe.fit(X.iloc[tr_idx], y[tr_idx])
         oof_preds[va_idx] = np.clip(fold_pipe.predict(X.iloc[va_idx]), 500.0, None)
@@ -418,17 +465,41 @@ def train_and_evaluate(
     final_pipeline = _build_pipeline()
     final_pipeline.fit(X, y)
 
+    xgb_ape = np.abs(y - oof_preds) / y * 100.0
+    base_ape = np.abs(y - base_oof) / y * 100.0
+
+    xgb_mape = float(mean_absolute_percentage_error(y, oof_preds) * 100.0)
+    xgb_med_ape = float(np.median(xgb_ape))
+    xgb_mae = float(mean_absolute_error(y, oof_preds))
+    xgb_rmse = float(root_mean_squared_error(y, oof_preds))
+    xgb_r2 = float(r2_score(y, oof_preds))
+
+    base_mape = float(mean_absolute_percentage_error(y, base_oof) * 100.0)
+    base_med_ape = float(np.median(base_ape))
+    base_mae = float(mean_absolute_error(y, base_oof))
+    base_r2 = float(r2_score(y, base_oof))
+
     metadata: Dict[str, Any] = {
         "model": "XGBRegressor",
-        "mae": round(float(mean_absolute_error(y, oof_preds)), 2),
-        "rmse": round(float(root_mean_squared_error(y, oof_preds)), 2),
-        "mape": round(float(mean_absolute_percentage_error(y, oof_preds) * 100.0), 2),
-        "r2": round(float(r2_score(y, oof_preds)), 4),
+        "mae": round(xgb_mae, 2),
+        "rmse": round(xgb_rmse, 2),
+        "mape": round(xgb_mape, 2),
+        "median_ape": round(xgb_med_ape, 2),
+        "r2": round(xgb_r2, 4),
+        "baseline_name": "Category + Brand Median",
+        "baseline_mae": round(base_mae, 2),
+        "baseline_mape": round(base_mape, 2),
+        "baseline_median_ape": round(base_med_ape, 2),
+        "baseline_r2": round(base_r2, 4),
+        "mape_improvement_pct": round((base_mape - xgb_mape) / max(base_mape, 1e-6) * 100.0, 1),
+        "median_ape_improvement_pct": round((base_med_ape - xgb_med_ape) / max(base_med_ape, 1e-6) * 100.0, 1),
+        "mae_improvement_pct": round((base_mae - xgb_mae) / max(base_mae, 1e-6) * 100.0, 1),
+        "price_buckets": _compute_bucket_metrics(y, oof_preds, base_oof),
         "fit_time_s": elapsed,
         "n_samples": int(len(df)),
         "n_unique_models": n_unique_models,
         "cv_strategy": cv_label,
-        "target": "price (log1p transformed)",
+        "target": "log1p(price) -> expm1",
         "features_used": CATEGORICAL_FEATURES + NUMERIC_FEATURES,
         "categories": sorted(df["category"].unique().tolist()),
         "trained_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -478,10 +549,19 @@ def main(category: Optional[str] = None, all_categories: bool = False) -> Dict[s
 
     meta = train_and_evaluate()
     logging.info(
-        "%s (%s, n=%d, unique_models=%d): MAE=₹%.1f  RMSE=₹%.1f  MAPE=%.2f%%  R2=%.4f",
+        "%s (%s, n=%d, unique_models=%d): MedAPE=%.2f%% (%.1f%% better vs baseline %.2f%%) | "
+        "MAPE=%.2f%% (%.1f%% better vs %.2f%%) | MAE=₹%.0f | R2=%.4f",
         meta["model"], meta["cv_strategy"], meta["n_samples"], meta["n_unique_models"],
-        meta["mae"], meta["rmse"], meta["mape"], meta["r2"],
+        meta["median_ape"], meta["median_ape_improvement_pct"], meta["baseline_median_ape"],
+        meta["mape"], meta["mape_improvement_pct"], meta["baseline_mape"],
+        meta["mae"], meta["r2"],
     )
+    for b in meta.get("price_buckets", []):
+        logging.info(
+            "  %-12s n=%3d | XGB MedAPE=%5.2f%% MAPE=%5.2f%% MAE=₹%7.0f | Baseline MedAPE=%5.2f%% MAPE=%5.2f%%",
+            b["bucket"], b["n"], b["xgb_median_ape"], b["xgb_mape"], b["xgb_mae"],
+            b["baseline_median_ape"], b["baseline_mape"],
+        )
     return meta
 
 

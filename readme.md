@@ -69,7 +69,7 @@ data/*_matched_products.csv  &  data/price_history.csv
    python forecasting.py --all
    ```
 
-   Trains a single leak-free `XGBRegressor` pipeline (`log1p(price)` target using product category, platform, brand, rating, and parsed hardware/appliance specifications — without MRP or discount leakage) evaluated with 5-Fold `GroupKFold` by canonical model, and saves `models/xgb_price_model.pkl`.
+   Trains a single leak-free `XGBRegressor` pipeline (`objective="reg:absoluteerror"` on `log1p(price)`, inverted via `expm1` at prediction time) using product category, platform, brand, rating, and parsed hardware/appliance specifications without MRP or discount leakage. Evaluated via 5-Fold `GroupKFold` against an out-of-fold **Category + Brand Median baseline**, reporting **Median APE**, **MAPE**, **MAE**, **R²**, and per-price-bucket error breakdowns saved in `models/xgb_price_model.pkl`.
 
 3. **Launch the dashboard**
 

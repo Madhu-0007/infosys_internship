@@ -156,34 +156,77 @@ def render_ml_view(comp_df: pd.DataFrame, market_df: pd.DataFrame) -> None:
         else:
             st.warning("Enter a product title to generate an ML price prediction.")
 
-    # 2. Trained XGBoost Model Performance
+    # 2. Trained XGBoost Model Performance vs Baseline
     meta = analytics.get_model_metrics()
     with st.container(border=True):
-        st.subheader("XGBoost model performance")
+        st.subheader("XGBoost model performance vs Category+Brand median baseline")
         if meta:
             b1, b2, b3, b4 = st.columns(4)
             with b1:
-                st.metric("Model", str(meta.get("model", "XGBRegressor")), border=True)
+                med_imp = meta.get("median_ape_improvement_pct")
+                st.metric(
+                    "Median APE",
+                    f"{float(meta.get('median_ape', 0)):.2f}%",
+                    delta=f"{med_imp:.1f}% better than baseline" if med_imp is not None else None,
+                    delta_color="normal" if med_imp is not None else "off",
+                    border=True,
+                )
             with b2:
-                st.metric("MAPE", f"{float(meta.get('mape', 0)):.2f}%", border=True)
+                mape_imp = meta.get("mape_improvement_pct")
+                st.metric(
+                    "Mean APE (MAPE)",
+                    f"{float(meta.get('mape', 0)):.2f}%",
+                    delta=f"{mape_imp:.1f}% better than baseline" if mape_imp is not None else None,
+                    delta_color="normal" if mape_imp is not None else "off",
+                    border=True,
+                )
             with b3:
-                st.metric("MAE", f"₹{float(meta.get('mae', 0)):,.0f}", border=True)
+                mae_imp = meta.get("mae_improvement_pct")
+                st.metric(
+                    "MAE",
+                    f"₹{float(meta.get('mae', 0)):,.0f}",
+                    delta=f"{mae_imp:.1f}% better than baseline" if mae_imp is not None else None,
+                    delta_color="normal" if mae_imp is not None else "off",
+                    border=True,
+                )
             with b4:
-                st.metric("R² score", f"{float(meta.get('r2', 0)):.4f}", border=True)
+                base_r2 = meta.get("baseline_r2")
+                st.metric(
+                    "R² score",
+                    f"{float(meta.get('r2', 0)):.4f}",
+                    delta=f"Baseline R² {base_r2:.2f}" if base_r2 is not None else None,
+                    delta_color="off",
+                    border=True,
+                )
 
-            meta_parts = []
-            if meta.get("rmse") is not None:
-                meta_parts.append(f"RMSE: ₹{float(meta['rmse']):,.0f}")
+            buckets = meta.get("price_buckets") or []
+            if buckets:
+                st.caption("Error breakdown by price tier (showing how low-price outliers pull mean MAPE above Median APE):")
+                st.dataframe(
+                    pd.DataFrame(buckets),
+                    hide_index=True,
+                    column_config={
+                        "bucket": st.column_config.TextColumn("Price bucket"),
+                        "n": st.column_config.NumberColumn("Items", format="%d"),
+                        "xgb_median_ape": st.column_config.NumberColumn("XGB Median APE", format="%.2f%%"),
+                        "xgb_mape": st.column_config.NumberColumn("XGB MAPE", format="%.2f%%"),
+                        "xgb_mae": st.column_config.NumberColumn("XGB MAE", format="₹%,.0f"),
+                        "baseline_median_ape": st.column_config.NumberColumn("Baseline Med APE", format="%.2f%%"),
+                        "baseline_mape": st.column_config.NumberColumn("Baseline MAPE", format="%.2f%%"),
+                    },
+                )
+
+            meta_parts = [f"Model: {meta.get('model', 'XGBRegressor')}", f"Target: {meta.get('target', 'log1p(price)')}"]
+            if meta.get("baseline_mape") is not None:
+                meta_parts.append(
+                    f"{meta.get('baseline_name', 'Baseline')}: MedAPE {meta.get('baseline_median_ape', 0):.2f}%, "
+                    f"MAPE {meta['baseline_mape']:.2f}%"
+                )
             if meta.get("cv_strategy"):
                 meta_parts.append(f"CV: {meta['cv_strategy']}")
             if meta.get("n_samples"):
-                meta_parts.append(f"Samples: {meta['n_samples']}")
-            if meta.get("n_unique_models"):
-                meta_parts.append(f"Unique models: {meta['n_unique_models']}")
-            if meta.get("trained_at"):
-                meta_parts.append(f"Trained: {meta['trained_at']}")
-            if meta_parts:
-                st.caption(" · ".join(meta_parts))
+                meta_parts.append(f"Samples: {meta['n_samples']} ({meta.get('n_unique_models', '?')} models)")
+            st.caption(" · ".join(meta_parts))
         else:
             st.info("No model artifact found. Run `python forecasting.py --all` to train XGBoost.")
 

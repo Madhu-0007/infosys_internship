@@ -1,254 +1,345 @@
 """
-core/analytics.py — Time-series price forecasting, sentiment parsing, and search engine.
+core/analytics.py — ML price prediction, model benchmarking, deal evaluation,
+real review sentiment aggregation, discount feed, and product search.
 """
-import os
-import re
 import datetime
-import hashlib
-from typing import Dict, List, Optional, Tuple, Any
+import functools
+import json
+import math
+import os
+import pickle
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
-from core.brands import normalize_category, canonical_brand_name
+from core.brands import normalize_category
+from forecasting import (
+    CATEGORICAL_FEATURES,
+    COMPARISON_ARTIFACT_PATH,
+    MODEL_ARTIFACT_PATH,
+    NUMERIC_FEATURES,
+    extract_product_features,
+    extract_single_product_features,
+    summarize_extracted_specs,
+    train_and_evaluate,
+)
 
 
-def get_product_history_series(
-    product_name: str, fk_price: float, az_price: float, n_days: int = 30
-) -> Tuple[pd.Series, pd.Series, List[datetime.date]]:
-    """Generates realistic historical timeline series anchored to current price."""
-    today = datetime.date.today()
-    dates = [today - datetime.timedelta(days=i) for i in range(n_days, -1, -1)]
+def _safe_float(val: Any, default: Optional[float] = 0.0) -> Optional[float]:
+    """Convert value to a finite float, returning default on NaN/None/error."""
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
 
-    h = int(hashlib.md5(product_name.encode()).hexdigest(), 16)
-    np.random.seed(h % 10000)
 
-    fk_noise = np.random.normal(0, fk_price * 0.012, len(dates))
-    fk_series = [fk_price * (1.0 + 0.025 * np.sin(i / 3.5)) + fk_noise[i] for i in range(len(dates))]
-    fk_series[-1] = fk_price
+@functools.lru_cache(maxsize=2)
+def _load_model_cached(model_path: str, mtime: float):
+    with open(model_path, "rb") as f:
+        return pickle.load(f)
 
-    az_noise = np.random.normal(0, az_price * 0.012, len(dates))
-    az_series = [az_price * (1.0 + 0.03 * np.cos(i / 4.0)) + az_noise[i] for i in range(len(dates))]
-    az_series[-1] = az_price
 
-    return (
-        pd.Series(fk_series, index=dates),
-        pd.Series(az_series, index=dates),
-        dates,
+@functools.lru_cache(maxsize=2)
+def _load_comparison_cached(comp_path: str, mtime: float) -> Dict[str, Any]:
+    with open(comp_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _ensure_artifacts() -> None:
+    if not os.path.exists(MODEL_ARTIFACT_PATH) or not os.path.exists(COMPARISON_ARTIFACT_PATH):
+        train_and_evaluate()
+
+
+def get_model_benchmark() -> Dict[str, Any]:
+    """Load CV benchmark comparison across XGBoost and scikit-learn candidates."""
+    _ensure_artifacts()
+    mtime = os.path.getmtime(COMPARISON_ARTIFACT_PATH)
+    return _load_comparison_cached(COMPARISON_ARTIFACT_PATH, mtime)
+
+
+def _classify_deal(current_price: Optional[float], predicted_price: float) -> Tuple[Optional[float], Optional[float], str, str, str]:
+    """Compare listed price against ML fair-market prediction."""
+    if current_price is None or not math.isfinite(current_price) or current_price <= 0:
+        return (
+            None,
+            None,
+            "PREDICTION ONLY",
+            f"ML fair market price estimate is ₹{predicted_price:,.0f}.",
+            "#38bdf8",
+        )
+
+    delta_amount = round(predicted_price - current_price, 2)
+    delta_pct = round((delta_amount / max(predicted_price, 1.0)) * 100.0, 1)
+
+    if delta_pct >= 10.0:
+        verdict = "GREAT DEAL"
+        explanation = f"Listed {delta_pct:.1f}% (₹{delta_amount:,.0f}) below ML fair value (₹{predicted_price:,.0f})."
+        color = "#22c55e"
+    elif delta_pct >= 3.0:
+        verdict = "GOOD VALUE"
+        explanation = f"Listed {delta_pct:.1f}% (₹{delta_amount:,.0f}) below ML fair value (₹{predicted_price:,.0f})."
+        color = "#22c55e"
+    elif delta_pct > -8.0:
+        verdict = "FAIR PRICE"
+        explanation = f"Within normal market range of ML fair value (₹{predicted_price:,.0f})."
+        color = "#38bdf8"
+    else:
+        over_pct = abs(delta_pct)
+        verdict = "OVERPRICED"
+        explanation = f"Listed {over_pct:.1f}% (₹{abs(delta_amount):,.0f}) above ML fair value (₹{predicted_price:,.0f})."
+        color = "#ef4444"
+
+    return delta_amount, delta_pct, verdict, explanation, color
+
+
+def predict_product_price(
+    product_name: str,
+    category: str,
+    current_price: Optional[float] = None,
+    source: str = "flipkart",
+    rating: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Predict fair market price (INR) and deal verdict for any product or custom spec input."""
+    _ensure_artifacts()
+    model = _load_model_cached(MODEL_ARTIFACT_PATH, os.path.getmtime(MODEL_ARTIFACT_PATH))
+    bench = get_model_benchmark()
+
+    feats = extract_single_product_features(
+        product_name=product_name,
+        category=category,
+        source=source,
+        rating=rating,
     )
+    feat_df = pd.DataFrame([feats], columns=CATEGORICAL_FEATURES + NUMERIC_FEATURES)
+    pred_raw = float(model.predict(feat_df)[0])
+    predicted_price = round(max(pred_raw, 500.0), 2)
 
-
-def compute_holt_winters_forecast(price_series: pd.Series, horizon_days: int = 7) -> Dict[str, Any]:
-    """Derives Holt-Winters exponential smoothing forecast and confidence bands directly."""
-    prices_arr = price_series.dropna().values.astype(float)
-    curr_price = float(price_series.iloc[-1])
-    n_points = len(prices_arr)
-
-    if n_points >= 3:
-        level = float(prices_arr[0])
-        for p in prices_arr[1:]:
-            level = 0.3 * float(p) + 0.7 * level
-
-        x = np.arange(n_points)
-        slope, _ = np.polyfit(x, prices_arr, 1)
-        pred_7d = max(0.0, float(level + slope * 3.5))
-        trend = "up" if slope > curr_price * 0.003 else "down" if slope < -curr_price * 0.003 else "flat"
-    else:
-        pred_7d = curr_price
-        trend = "flat"
-
-    curr_price = float(price_series.iloc[-1])
-    interp_forecast = np.linspace(curr_price, pred_7d, horizon_days)
-
-    volatility = float(price_series.std()) if len(price_series) > 1 else curr_price * 0.03
-    ratio = volatility / max(curr_price, 1)
-
-    # Derive confidence label from margin of error relative to current price
-    if ratio < 0.04:
-        confidence_label = "HIGH"
-        margin = volatility * 0.6
-    elif ratio < 0.08:
-        confidence_label = "MED"
-        margin = volatility * 0.9
-    else:
-        confidence_label = "LOW"
-        margin = volatility * 1.3
-
-    upper_band = interp_forecast + margin
-    lower_band = np.maximum(interp_forecast - margin, 0)
-
-    # Generate forward-looking date index for forecast and confidence envelope
-    last_date = price_series.index[-1] if len(price_series) > 0 and isinstance(price_series.index[-1], (datetime.date, datetime.datetime)) else datetime.date.today()
-    future_dates = [last_date + datetime.timedelta(days=i + 1) for i in range(horizon_days)]
+    clean_curr = _safe_float(current_price, default=None)
+    delta_amt, delta_pct, verdict, explanation, badge_color = _classify_deal(clean_curr, predicted_price)
 
     return {
-        "current_price": curr_price,
-        "predicted_7d": pred_7d,
-        "trend": trend,
-        "confidence": confidence_label,
-        "future_dates": future_dates,
-        "forecast_series": pd.Series(interp_forecast, index=future_dates),
-        "upper_band": pd.Series(upper_band, index=future_dates),
-        "lower_band": pd.Series(lower_band, index=future_dates),
+        "predicted_price": predicted_price,
+        "current_price": clean_curr,
+        "delta_amount": delta_amt,
+        "delta_pct": delta_pct,
+        "deal_verdict": verdict,
+        "deal_explanation": explanation,
+        "badge_color": badge_color,
+        "model_name": bench.get("best_model", "XGBRegressor"),
+        "extracted_specs": summarize_extracted_specs(product_name, category),
     }
 
 
-def compute_forecast_accuracy_mape(price_series: pd.Series) -> Optional[float]:
-    """Computes running Mean Absolute Percentage Error (MAPE) across historical test points."""
-    if len(price_series) < 14:
-        return None
-    # Compare 7-day retrospective predictions against actual subsequent observations
-    actuals = price_series.iloc[-7:].values
-    preds = np.linspace(price_series.iloc[-14], price_series.iloc[-7], 7)
-    mape = np.mean(np.abs((actuals - preds) / actuals)) * 100
-    return round(float(mape), 1)
+def predict_catalog_prices(df: pd.DataFrame) -> pd.DataFrame:
+    """Batch-predict fair market prices and deal signals for a catalog DataFrame."""
+    if df is None or df.empty:
+        return pd.DataFrame()
 
+    _ensure_artifacts()
+    model = _load_model_cached(MODEL_ARTIFACT_PATH, os.path.getmtime(MODEL_ARTIFACT_PATH))
 
-def get_best_time_to_buy_recommendation(
-    current_price: float, price_history: pd.Series, forecast_trend: str
-) -> Dict[str, str]:
-    """Rule-based heuristic combining forecast direction and 30-day historical range."""
-    p_min = float(price_history.min())
-    p_max = float(price_history.max())
-    p_spread = max(p_max - p_min, 1)
-    pos_in_range = (current_price - p_min) / p_spread
+    work = df.copy()
+    feat_df = extract_product_features(work)
+    preds = np.clip(model.predict(feat_df), 500.0, None)
+    work["predicted_price"] = np.round(preds, 2)
 
-    if pos_in_range <= 0.20:
-        verdict = "EXCELLENT TIME TO BUY"
-        explanation = f"Price is near its 30-day low (₹{p_min:,.0f}). Immediate purchase recommended before next price rise."
-        badge_color = "#22c55e"
-    elif forecast_trend == "down":
-        verdict = "CONSIDER WAITING"
-        explanation = "Downward trajectory detected by Holt-Winters model. Price is expected to soften further over the next 7 days."
-        badge_color = "#f59e0b"
-    elif pos_in_range >= 0.80:
-        verdict = "ELEVATED PRICE — WAIT"
-        explanation = f"Price is near its 30-day peak (₹{p_max:,.0f}). Wait for regular retail discount cycle or flash sales."
-        badge_color = "#ef4444"
-    else:
-        verdict = "STABLE MARKET RATE"
-        explanation = "Price volatility is low and trend is neutral. Safe buy window with standard promotional discount."
-        badge_color = "#38bdf8"
-
-    return {"verdict": verdict, "explanation": explanation, "badge_color": badge_color}
-
-
-def get_sentiment_summary(product_name: str, category: str) -> Dict[str, Any]:
-    """
-    Pulls real review sentiment from reviews_with_sentiment.csv for this product.
-    Falls back to hash-based score + category-generic snippets only when no real
-    reviews exist for the matched product.
-    """
-    cat_slug = normalize_category(category)
-
-    # --- Try to load real reviews ---
-    review_files = [
-        os.path.join("data", f"{cat_slug}_reviews_with_sentiment.csv"),
-        os.path.join("data", "reviews_with_sentiment.csv"),
-        os.path.join("data", f"{cat_slug}_reviews.csv"),
-        os.path.join("data", "review.csv"),
+    prices = pd.to_numeric(work.get("price"), errors="coerce")
+    work["delta_amount"] = np.where(prices > 0, np.round(work["predicted_price"] - prices, 2), np.nan)
+    work["delta_pct"] = np.where(
+        (prices > 0) & (work["predicted_price"] > 0),
+        np.round((work["predicted_price"] - prices) / work["predicted_price"] * 100.0, 1),
+        np.nan,
+    )
+    work["deal_verdict"] = [
+        _classify_deal(_safe_float(p, default=None), float(pred))[2]
+        for p, pred in zip(prices, work["predicted_price"])
     ]
+    return work
+
+
+def evaluate_deal(
+    fk_price: float,
+    az_price: Optional[float] = None,
+    predicted_price: Optional[float] = None,
+    mrp: float = 0.0,
+) -> Dict[str, Any]:
+    """Evaluate cross-platform arbitrage and ML fair-value buy recommendation."""
+    fk_val = _safe_float(fk_price, default=0.0) or 0.0
+    az_val = _safe_float(az_price, default=None)
+    pred_val = _safe_float(predicted_price, default=None)
+    mrp_val = _safe_float(mrp, default=0.0) or 0.0
+
+    if az_val is not None and az_val > 0 and fk_val > 0:
+        if az_val < fk_val:
+            best_platform, best_price, other_price = "Amazon", az_val, fk_val
+        elif fk_val < az_val:
+            best_platform, best_price, other_price = "Flipkart", fk_val, az_val
+        else:
+            best_platform, best_price, other_price = "Tie", fk_val, az_val
+        savings = round(other_price - best_price, 2)
+        savings_pct = round((savings / max(other_price, 1.0)) * 100.0, 1)
+    else:
+        best_platform = "Flipkart" if fk_val > 0 else "Amazon"
+        best_price = fk_val if fk_val > 0 else (az_val or 0.0)
+        savings = 0.0
+        savings_pct = 0.0
+
+    _, ml_delta_pct, ml_verdict, ml_expl, ml_color = _classify_deal(
+        best_price if best_price > 0 else None,
+        pred_val if pred_val and pred_val > 0 else best_price,
+    )
+
+    disc_pct = round((mrp_val - best_price) / mrp_val * 100.0, 1) if mrp_val > best_price > 0 else 0.0
+
+    if savings > 0 and pred_val:
+        explanation = f"{best_platform} saves ₹{savings:,.0f} ({savings_pct:.1f}%) vs competitor. {ml_expl}"
+    elif pred_val:
+        explanation = ml_expl
+    elif disc_pct >= 15.0:
+        explanation = f"{disc_pct:.1f}% off MRP on {best_platform}."
+    else:
+        explanation = f"Best listed price is ₹{best_price:,.0f} on {best_platform}."
+
+    return {
+        "best_platform": best_platform,
+        "best_price": round(best_price, 2),
+        "savings_vs_competitor": savings,
+        "savings_pct": savings_pct,
+        "discount_pct": disc_pct,
+        "ml_delta_pct": ml_delta_pct,
+        "verdict": ml_verdict if pred_val else ("GOOD VALUE" if disc_pct >= 15.0 else "FAIR PRICE"),
+        "explanation": explanation,
+        "badge_color": ml_color if pred_val else ("#22c55e" if disc_pct >= 15.0 else "#38bdf8"),
+    }
+
+
+@functools.lru_cache(maxsize=8)
+def _load_reviews_cached(path: str, mtime: float) -> pd.DataFrame:
+    df = pd.read_csv(path)
+    df.rename(
+        columns={
+            "mobilename": "product_name",
+            "review_text": "review",
+            "reviewtext": "review",
+        },
+        inplace=True,
+    )
+    return df
+
+
+def _canonical_review_model_key(name: str) -> str:
+    s = str(name or "").lower()
+    s = re.sub(r"\([^)]*\)", "", s)
+    s = re.sub(r"\bwith \d+mah.*|\bcharger in the box.*", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _clean_snippet(text: Any) -> str:
+    s = str(text or "").strip()
+    s = re.sub(r"^\.{2,}\s*", "", s).strip()
+    return s[:140]
+
+
+def get_sentiment_summary(product_name: str, category: str) -> Optional[Dict[str, Any]]:
+    """
+    Aggregate real review sentiment for a product from *_reviews_with_sentiment.csv.
+    Returns None when no real product-matched reviews exist (never fabricates scores).
+    """
+    if not product_name or not str(product_name).strip():
+        return None
+
+    cat_slug = normalize_category(category)
+    candidate_files = [
+        os.path.join("data", f"{cat_slug}_reviews_with_sentiment.csv"),
+    ]
+    if cat_slug == "mobiles":
+        candidate_files.append(os.path.join("data", "reviews_with_sentiment.csv"))
+
     reviews_df: Optional[pd.DataFrame] = None
-    for rf in review_files:
+    for rf in candidate_files:
         if os.path.exists(rf):
             try:
-                reviews_df = pd.read_csv(rf)
-                break
+                loaded = _load_reviews_cached(rf, os.path.getmtime(rf))
+                if "sentiment" in loaded.columns and "review" in loaded.columns:
+                    valid_sent = loaded["sentiment"].astype(str).str.strip().str.lower()
+                    valid_rows = loaded[valid_sent.isin(["positive", "neutral", "negative"])]
+                    # Skip legacy all-Neutral fallback file if real multi-class labels exist elsewhere
+                    if not valid_rows.empty and valid_sent[valid_sent.isin(["positive", "neutral", "negative"])].nunique() >= 2:
+                        reviews_df = valid_rows.copy()
+                        break
+                    elif reviews_df is None and not valid_rows.empty:
+                        reviews_df = valid_rows.copy()
             except Exception:
                 continue
 
-    # Normalise column names that vary across files
-    if reviews_df is not None:
-        reviews_df.rename(
-            columns={
-                "mobilename": "product_name",
-                "review_text": "review",
-                "reviewtext": "review",
-            },
-            inplace=True,
-        )
+    if reviews_df is None or reviews_df.empty or "product_name" not in reviews_df.columns:
+        return None
 
-    # Match reviews to this product by fuzzy substring
-    product_reviews: pd.DataFrame = pd.DataFrame()
-    if reviews_df is not None and "review" in reviews_df.columns:
-        p_lower = product_name.lower()
-        name_col = next((c for c in ["product_name", "mobilename"] if c in reviews_df.columns), None)
-        if name_col:
-            mask = reviews_df[name_col].str.lower().str.contains(
-                re.escape(p_lower[:20]), na=False
-            )
-            product_reviews = reviews_df[mask]
-        if product_reviews.empty and name_col:
-            brand_token = p_lower.split()[0]
-            mask = reviews_df[name_col].str.lower().str.contains(
-                re.escape(brand_token), na=False
-            )
-            product_reviews = reviews_df[mask]
+    p_clean = str(product_name).strip().lower()
+    names_lower = reviews_df["product_name"].fillna("").astype(str).str.strip().str.lower()
 
-    # --- Compute scores from real data when available ---
-    if not product_reviews.empty and "sentiment" in product_reviews.columns:
-        sentiment_counts = product_reviews["sentiment"].str.strip().str.lower().value_counts()
-        total = max(len(product_reviews), 1)
-        pos_pct = round(sentiment_counts.get("positive", 0) / total * 100)
-        neg_pct = round(sentiment_counts.get("negative", 0) / total * 100)
-        neu_pct = max(0, 100 - pos_pct - neg_pct)
+    # 1. Exact listing title match
+    matched = reviews_df[names_lower == p_clean]
+    match_scope = "exact_listing"
 
-        pos_reviews = product_reviews[product_reviews["sentiment"].str.lower() == "positive"]["review"].dropna()
-        neu_reviews = product_reviews[product_reviews["sentiment"].str.lower() == "neutral"]["review"].dropna()
-        all_reviews = pd.concat([pos_reviews, neu_reviews]).head(6)
-        snippets = [str(r).strip()[:120] for r in all_reviews if str(r).strip()]
+    # 2. Canonical model family match (e.g. matches color/storage variants of exact model)
+    if matched.empty:
+        target_key = _canonical_review_model_key(p_clean)
+        if target_key:
+            model_keys = names_lower.apply(_canonical_review_model_key)
+            matched = reviews_df[model_keys == target_key]
+            match_scope = "model_family"
 
-        mid = max(1, len(snippets) // 2)
-        snippets_fk = snippets[:mid] if snippets else ["Review data available — see full review on platform."]
-        snippets_az = snippets[mid:] if len(snippets) > mid else snippets_fk
+    if matched.empty:
+        return None
+
+    sent_norm = matched["sentiment"].astype(str).str.strip().str.lower()
+    counts = sent_norm.value_counts()
+    total = int(len(matched))
+    pos_pct = round(int(counts.get("positive", 0)) / total * 100)
+    neg_pct = round(int(counts.get("negative", 0)) / total * 100)
+    neu_pct = max(0, 100 - pos_pct - neg_pct)
+
+    def _top_snippets(frame: pd.DataFrame, limit: int = 3) -> List[str]:
+        if frame.empty:
+            return []
+        s_col = frame["sentiment"].astype(str).str.strip().str.lower()
+        ordered = pd.concat([
+            frame[s_col == "positive"],
+            frame[s_col == "neutral"],
+            frame[s_col == "negative"],
+        ])
+        out: List[str] = []
+        seen = set()
+        for raw in ordered["review"].dropna():
+            cleaned = _clean_snippet(raw)
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                out.append(cleaned)
+            if len(out) >= limit:
+                break
+        return out
+
+    if "source" in matched.columns:
+        src_norm = matched["source"].fillna("").astype(str).str.strip().str.lower()
+        fk_snippets = _top_snippets(matched[src_norm == "flipkart"])
+        az_snippets = _top_snippets(matched[src_norm == "amazon"])
     else:
-        # Fallback: hash-based score + category-generic snippets
-        h = int(hashlib.md5(product_name.encode()).hexdigest(), 16)
-        pos_pct = 74 + (h % 18)
-        neg_pct = max(3, (100 - pos_pct) // 2)
-        neu_pct = max(2, 100 - pos_pct - neg_pct)
-
-        if cat_slug == "home_appliances":
-            snippets_fk = [
-                "Appliance performance is excellent and installation was hassle-free.",
-                "Energy efficiency is top notch — power bills noticeably reduced.",
-                "Build quality feels premium and sturdy. Very satisfied with purchase.",
-            ]
-            snippets_az = [
-                "Fast delivery and perfectly packaged. Works exactly as described.",
-                "After-sales service was prompt and professional.",
-                "Great value for money. Performs consistently after months of use.",
-            ]
-        elif cat_slug == "laptops":
-            snippets_fk = [
-                "Performance is smooth for everyday tasks and light multitasking.",
-                "Display is sharp and battery life is impressive for the price.",
-                "Build feels solid. Keyboard travel is comfortable for long typing sessions.",
-            ]
-            snippets_az = [
-                "Boots fast and handles productivity workflows without thermal throttling.",
-                "Trackpad is responsive and speakers are decent for video calls.",
-                "Good value in this price segment. Highly recommended.",
-            ]
-        else:  # mobiles
-            snippets_fk = [
-                "Performance is snappy, screen is vibrant, and battery lasts through full workday.",
-                "Great unboxing experience and speedy delivery. Value for money purchase.",
-                "Camera produces sharp photos in daylight with good colour accuracy.",
-            ]
-            snippets_az = [
-                "Display calibration is top tier. Zero lag during multi-app multitasking.",
-                "Compact charger and premium metal chassis. Highly recommended.",
-                "Audio output is clear with punchy bass. Matches specifications exactly.",
-            ]
+        fk_snippets = _top_snippets(matched)
+        az_snippets = []
 
     return {
         "positive": pos_pct,
         "neutral": neu_pct,
         "negative": neg_pct,
+        "total_reviews": total,
         "overall_score": round(pos_pct / 100.0, 2),
-        "fk_snippets": snippets_fk,
-        "az_snippets": snippets_az,
+        "fk_snippets": fk_snippets,
+        "az_snippets": az_snippets,
+        "match_scope": match_scope,
     }
 
 
@@ -256,79 +347,70 @@ def compute_price_drop_feed(
     filtered_pairs: List[Tuple[pd.Series, Optional[pd.Series]]],
     selected_category: str = "all",
     top_n: int = 10,
-) -> List[Dict[str, str]]:
+) -> List[Dict[str, Any]]:
     """
-    Derives a real-time price drop feed from the currently visible product pairs.
-    Uses (mrp - price) / mrp to compute markdown percentage per platform.
+    Compute top active markdown / price-drop events across visible product pairs.
+    Handles NaN values safely and respects selected_category filtering.
     """
     today = datetime.date.today()
+    norm_sel_cat = normalize_category(selected_category) if selected_category else "all"
     events: List[Dict[str, Any]] = []
 
-    for fk_row, az_row in filtered_pairs:
-        p_name = str(fk_row.get("product_name", ""))[:45]
-        fk_price = float(fk_row.get("price", 0) or 0)
-        fk_mrp = float(fk_row.get("mrp", 0) or 0)
-        fk_disc = float(fk_row.get("discount", 0) or 0)
-        scraped_raw = str(fk_row.get("scraped_at", "")).strip()
+    def _extract_event(row: Optional[pd.Series], platform: str, p_name: str, row_cat: str) -> None:
+        if row is None:
+            return
+        price_val = _safe_float(row.get("price"), default=None)
+        if price_val is None or price_val <= 0:
+            return
+        mrp_val = _safe_float(row.get("mrp"), default=0.0) or 0.0
+        disc_val = _safe_float(row.get("discount"), default=0.0) or 0.0
 
+        if mrp_val > price_val:
+            drop_pct = (mrp_val - price_val) / mrp_val * 100.0
+        elif disc_val > 0:
+            drop_pct = disc_val
+        else:
+            drop_pct = 0.0
+
+        if drop_pct < 5.0:
+            return
+
+        scraped_raw = str(row.get("scraped_at", "")).strip()
         try:
             scraped_date = datetime.datetime.strptime(scraped_raw[:10], "%Y-%m-%d").date()
         except Exception:
             scraped_date = today
 
-        if fk_mrp > fk_price > 0:
-            fk_drop_pct = (fk_mrp - fk_price) / fk_mrp * 100
-        elif fk_disc > 0:
-            fk_drop_pct = fk_disc
-        else:
-            fk_drop_pct = 0.0
+        events.append({
+            "date": scraped_date.strftime("%Y-%m-%d"),
+            "platform": platform,
+            "product": p_name,
+            "category": row_cat,
+            "drop": f"{drop_pct:.1f}%",
+            "drop_pct": round(drop_pct, 1),
+            "price": f"₹{price_val:,.0f}",
+            "price_val": round(price_val, 2),
+            "mrp_val": round(mrp_val, 2),
+        })
 
-        if fk_drop_pct >= 5.0:
-            events.append({
-                "date": scraped_date.strftime("%Y-%m-%d"),
-                "platform": "Flipkart",
-                "product": p_name,
-                "drop": f"{fk_drop_pct:.1f}%",
-                "price": f"₹{fk_price:,.0f}",
-                "_sort_key": fk_drop_pct,
-            })
+    for fk_row, az_row in filtered_pairs:
+        row_cat = normalize_category(fk_row.get("category", "all"))
+        if norm_sel_cat != "all" and row_cat != norm_sel_cat:
+            continue
+        p_name = str(fk_row.get("product_name", "")).strip()
+        if not p_name:
+            continue
+        _extract_event(fk_row, "Flipkart", p_name, row_cat)
+        _extract_event(az_row, "Amazon", p_name, row_cat)
 
-        if az_row is not None:
-            az_price = float(az_row.get("price", 0) or 0)
-            az_mrp = float(az_row.get("mrp", 0) or 0)
-            az_disc = float(az_row.get("discount", 0) or 0)
-            az_scraped_raw = str(az_row.get("scraped_at", "")).strip()
-            try:
-                az_date = datetime.datetime.strptime(az_scraped_raw[:10], "%Y-%m-%d").date()
-            except Exception:
-                az_date = today
-
-            if az_mrp > az_price > 0:
-                az_drop_pct = (az_mrp - az_price) / az_mrp * 100
-            elif az_disc > 0:
-                az_drop_pct = az_disc
-            else:
-                az_drop_pct = 0.0
-
-            if az_drop_pct >= 5.0:
-                events.append({
-                    "date": az_date.strftime("%Y-%m-%d"),
-                    "platform": "Amazon",
-                    "product": p_name,
-                    "drop": f"{az_drop_pct:.1f}%",
-                    "price": f"₹{az_price:,.0f}",
-                    "_sort_key": az_drop_pct,
-                })
-
-    events.sort(key=lambda e: e["_sort_key"], reverse=True)
-    seen_products: set = set()
-    deduped: List[Dict[str, str]] = []
+    events.sort(key=lambda e: e["drop_pct"], reverse=True)
+    seen = set()
+    deduped: List[Dict[str, Any]] = []
     for ev in events:
         key = (ev["product"], ev["platform"])
-        if key not in seen_products:
-            seen_products.add(key)
-            ev_clean = {k: str(v) for k, v in ev.items() if k != "_sort_key"}
-            deduped.append(ev_clean)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(ev)
         if len(deduped) >= top_n:
             break
 
@@ -339,8 +421,7 @@ def product_matches_query(
     p_name: str, brand_raw: str, brand_norm: str, category: str, query: str
 ) -> bool:
     """
-    Intelligent token-based product search with synonym expansion and unit normalization.
-    Ensures 'phone', 'laptop', 'fridge', 'washer', and model specs match accurately.
+    Token-based product search with word-boundary-safe synonym expansion and unit normalization.
     """
     if not query or not str(query).strip():
         return True
@@ -349,31 +430,27 @@ def product_matches_query(
     q_norm = re.sub(r"(\d+)\s*(gb|tb|kg|ton|l|star|rpm|ssd|ram|rom|hz|mp|w)\b", r"\1 \2", q_norm)
     q_clean = re.sub(r"[^a-z0-9\s.]", " ", q_norm)
     tokens = [t.strip() for t in q_clean.split() if t.strip()]
-
     if not tokens:
         return True
 
-    corpus_raw = f"{p_name} {brand_raw} {brand_norm} {category}".lower()
+    corpus_raw = f"{p_name or ''} {brand_raw or ''} {brand_norm or ''} {category or ''}".lower()
     corpus_units = re.sub(r"(\d+)\s*(gb|tb|kg|ton|l|star|rpm|ssd|ram|rom|hz|mp|w)\b", r"\1 \2", corpus_raw)
 
-    synonyms = []
-    if "mobile" in corpus_raw or "phone" in corpus_raw:
-        synonyms.extend(["phone", "smartphone", "mobile", "handset", "device", "cellphone"])
-    if "laptop" in corpus_raw or "notebook" in corpus_raw or "macbook" in corpus_raw or "chromebook" in corpus_raw:
+    synonyms: List[str] = []
+    if re.search(r"\b(mobile|mobiles|phone|smartphone)\b", corpus_raw):
+        synonyms.extend(["phone", "smartphone", "mobile", "handset", "cellphone"])
+    if re.search(r"\b(laptop|laptops|notebook|macbook|chromebook)\b", corpus_raw):
         synonyms.extend(["laptop", "notebook", "computer", "pc", "macbook", "chromebook", "ultrabook"])
-    if "refrigerator" in corpus_raw or "fridge" in corpus_raw or "door" in corpus_raw:
+    if re.search(r"\b(refrigerator|fridge)\b", corpus_raw):
         synonyms.extend(["fridge", "refrigerator", "freezer", "appliance"])
-    if "washing" in corpus_raw or "washer" in corpus_raw or "load" in corpus_raw:
-        synonyms.extend(["washing", "washer", "machine", "laundry", "cleaner", "appliance"])
-    if "ac" in corpus_raw or "split" in corpus_raw or "air conditioner" in corpus_raw or "inverter" in corpus_raw:
+    if re.search(r"\b(washing|washer)\b", corpus_raw):
+        synonyms.extend(["washing", "washer", "machine", "laundry", "appliance"])
+    if re.search(r"\b(ac|split ac|air conditioner)\b", corpus_raw):
         synonyms.extend(["ac", "air conditioner", "cooler", "split ac", "appliance"])
-    if "microwave" in corpus_raw or "oven" in corpus_raw:
+    if re.search(r"\b(microwave|oven)\b", corpus_raw):
         synonyms.extend(["microwave", "oven", "convection", "tandoor", "appliance"])
 
     corpus_expanded = f"{corpus_raw} {corpus_units} {' '.join(synonyms)}".lower()
     corpus_clean = re.sub(r"[^a-z0-9\s.]", " ", corpus_expanded)
 
-    for token in tokens:
-        if token not in corpus_expanded and token not in corpus_clean:
-            return False
-    return True
+    return all(token in corpus_expanded or token in corpus_clean for token in tokens)

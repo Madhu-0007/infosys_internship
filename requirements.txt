@@ -4,16 +4,16 @@ pandas
 numpy
 plotly
 python-dotenv
-statsmodels
 
-# Authentication
-supabase
+# Machine Learning
+scikit-learn
+xgboost
+
+# Web Scraping
+beautifulsoup4
+curl_cffi
+requests
 
 # Sentiment Analysis
 openai
 tqdm
-
-# Web Scraping
-beautifulsoup4
-selenium
-webdriver-manager

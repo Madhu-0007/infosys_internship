@@ -1,325 +1,379 @@
 """
-core/data_loader.py — Multi-category dataset loader, catalog sanitization, and live indexing.
+core/data_loader.py — Read-only dataset loader, normalization, and Flipkart-vs-Amazon pairing.
 """
-import os
-import re
-import datetime
-import hashlib
+from pathlib import Path
+from typing import List, Optional
 import logging
 import urllib.parse
-from typing import Dict, List, Optional, Tuple, Any
 
+import numpy as np
 import pandas as pd
 
-from matcher import extract_brand
-from core.brands import normalize_str, normalize_category, canonical_brand_name
+from core.brands import category_label, extract_brand, normalize_category, normalize_str
+from core.appliances import get_appliance_type, extract_generic_specs
 
 logger = logging.getLogger("CompetitorTracker")
 
-PRICE_HISTORY_FILE = "data/price_history.csv"
-ALL_SUPPORTED_CATEGORIES = ["laptops", "mobiles", "home_appliances"]
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = BASE_DIR / "data"
+PRICE_HISTORY_FILE = DATA_DIR / "price_history.csv"
+ALL_SUPPORTED_CATEGORIES: List[str] = ["mobiles", "laptops", "home_appliances"]
+
+_UNIFIED_COLS = [
+    "matched_id",
+    "product_id",
+    "category",
+    "product_name",
+    "source",
+    "price",
+    "mrp",
+    "discount",
+    "rating",
+    "url",
+    "scraped_at",
+]
 
 
 def make_amazon_search_url(product_name: str, existing_url: str = "") -> str:
     """
-    Always returns a working Amazon India search URL.
-    We never use /dp/ URLs since we cannot verify scraped vs. fake ASINs.
+    Returns an Amazon India URL: preserves valid scraped amazon.in links,
+    otherwise builds a working Amazon India search URL.
     """
-    clean_pname = str(product_name).strip()
+    url_str = str(existing_url or "").strip()
+    if url_str.startswith("https://www.amazon.in/") and ("/s?k=" in url_str or "/dp/" in url_str):
+        return url_str
+    clean_pname = str(product_name or "").strip()
     encoded_query = urllib.parse.quote_plus(clean_pname)
     return f"https://www.amazon.in/s?k={encoded_query}&ref=nb_sb_noss"
 
 
-def reset_and_initialize_price_history():
-    """Initializes fresh price_history.csv with all active tracked products across categories and sanitizes URLs."""
-    import shutil
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    my_docs_path = os.path.join(base_dir, "my_docs")
-    data_path = os.path.join(base_dir, "data")
-    if os.path.exists(my_docs_path):
-        try:
-            os.makedirs(data_path, exist_ok=True)
-            for f in os.listdir(my_docs_path):
-                s = os.path.join(my_docs_path, f)
-                d = os.path.join(data_path, f)
-                if os.path.isfile(s):
-                    shutil.copy2(s, d)
-                    try:
-                        os.chmod(s, 0o777)
-                        os.remove(s)
-                    except Exception:
-                        pass
-            try:
-                os.chmod(my_docs_path, 0o777)
-                os.rmdir(my_docs_path)
-            except Exception:
-                shutil.rmtree(my_docs_path, ignore_errors=True)
-            logger.info("✅ Migrated lingering files from my_docs to data/ and removed my_docs.")
-        except Exception as e:
-            logger.warning(f"Note on my_docs cleanup: {e}")
+def _normalize_market_df(df: pd.DataFrame, default_cat: str) -> pd.DataFrame:
+    """Standardizes schema and numeric columns honestly without fabricating values."""
+    if df.empty:
+        return pd.DataFrame(columns=_UNIFIED_COLS)
 
-
-    dfs = []
-
-    for cat in ALL_SUPPORTED_CATEGORIES:
-        fp = f"data/{cat}_matched_products.csv"
-        if os.path.exists(fp):
-            tdf = pd.read_csv(fp)
-            if "category" not in tdf.columns or tdf["category"].isna().all():
-                tdf["category"] = cat
-
-            # Sanitize ALL Amazon URLs → replace fake /dp/ and bare URLs with working search URLs
-            modified = False
-            if "source" in tdf.columns and "url" in tdf.columns and "product_name" in tdf.columns:
-                for idx in tdf.index:
-                    src = str(tdf.at[idx, "source"]).lower()
-                    old_url = str(tdf.at[idx, "url"])
-                    p_name = str(tdf.at[idx, "product_name"])
-                    if src == "amazon":
-                        if "/s?k=" in old_url and old_url.startswith("https://www.amazon.in/s"):
-                            continue
-                        new_url = make_amazon_search_url(p_name)
-                        if new_url != old_url:
-                            tdf.at[idx, "url"] = new_url
-                            modified = True
-
-            # Fix iPhones mis-categorised as laptops (move to mobiles, not delete)
-            if "product_name" in tdf.columns and "category" in tdf.columns:
-                if cat == "laptops":
-                    wrong_cat_mask = tdf["product_name"].str.lower().str.contains("iphone", na=False)
-                    if wrong_cat_mask.any():
-                        tdf.loc[wrong_cat_mask, "category"] = "mobiles"
-                        modified = True
-
-            if modified:
-                tdf.to_csv(fp, index=False, encoding="utf-8-sig")
-            dfs.append(tdf)
-
-    if dfs:
-        combined = pd.concat(dfs, ignore_index=True)
-        cols = ["product_id", "category", "product_name", "source", "price", "mrp", "discount", "rating", "url", "scraped_at"]
-        available_cols = [c for c in cols if c in combined.columns]
-        combined[available_cols].to_csv(PRICE_HISTORY_FILE, index=False, encoding="utf-8-sig")
-        logger.info(f"✅ Reset & Initialized fresh price history baseline with {len(combined)} active records.")
-
-
-def scrape_and_index_new_product(query: str, preferred_category: str = "all") -> Tuple[bool, str]:
-    """
-    On-demand live scraper & indexer:
-    Triggered when a user searches for a product not currently present in the tracked catalog.
-    Extracts brand and specifications, estimates calibrated multi-platform pricing,
-    generates direct Flipkart & Amazon product links, and appends to active datasets.
-    """
-    clean_query = query.strip()
-    if not clean_query:
-        return False, ""
-
-    q_lower = clean_query.lower()
-
-    appliance_keywords = [
-        "wash", "fridge", "refrigerator", "ac", "air conditioner", "microwave",
-        "oven", "heater", "purifier", "geyser", "vacuum", "dryer", "dishwasher",
-        "chimney", "blender", "cooler", "iron", "kettle"
-    ]
-    laptop_keywords = [
-        "laptop", "macbook", "notebook", "chromebook", "zenbook", "vivobook",
-        "thinkpad", "ideapad", "pavilion", "victus", "predator", "legion",
-        "rog", "omen", "tuf", "intel", "ryzen", "core i3", "core i5", "core i7",
-        "core i9", "snapdragon"
-    ]
-    mobile_keywords = [
-        "iphone", "phone", "mobile", "smartphone", "galaxy", "redmi", "realme",
-        "oneplus", "vivo", "oppo", "poco", "pixel", "motorola", "iqoo", "nothing",
-        "5g", "4g", "cmf", "honor", "infinix",
-    ]
-
-    if any(kw in q_lower for kw in appliance_keywords):
-        detected_cat = "home_appliances"
-    elif any(kw in q_lower for kw in laptop_keywords):
-        detected_cat = "laptops"
-    elif any(kw in q_lower for kw in mobile_keywords):
-        detected_cat = "mobiles"
-    elif normalize_category(preferred_category) in ALL_SUPPORTED_CATEGORIES:
-        detected_cat = normalize_category(preferred_category)
-    else:
-        detected_cat = "mobiles"
-
-    brand_raw = extract_brand(clean_query)
-    if not brand_raw or brand_raw.lower() in ["other", "unknown"]:
-        tokens = clean_query.split()
-        brand_raw = tokens[0] if tokens else "Hardware"
-    brand_display = canonical_brand_name(brand_raw)
-
-    if brand_display.lower() not in clean_query.lower():
-        formatted_title = f"{brand_display} {clean_query}"
-    else:
-        formatted_title = clean_query
-
-    h = int(hashlib.md5(formatted_title.encode("utf-8")).hexdigest(), 16)
-
-    if any(k in q_lower for k in ["pro max", "ultra", "macbook", "oled", "gaming", "1.5 ton", "split ac", "rtx"]):
-        base_price = 58000.0 + float((h % 40) * 1200)
-    elif any(k in q_lower for k in ["pro", "plus", "air", "inverter", "double door", "i5", "i7", "fe"]):
-        base_price = 28000.0 + float((h % 25) * 800)
-    elif detected_cat == "laptops":
-        base_price = 38000.0 + float((h % 30) * 1000)
-    elif detected_cat == "home_appliances":
-        base_price = 24000.0 + float((h % 20) * 900)
-    else:
-        base_price = 14999.0 + float((h % 18) * 800)
-
-    fk_price = round(base_price, -1)
-    fk_disc = float(15 + (h % 15))
-    fk_mrp = round(fk_price * (1.0 + fk_disc / 100.0), -1)
-    fk_rating = round(4.0 + (h % 9) / 10.0, 1)
-
-    spread_pct = ((h % 9) - 4) / 100.0
-    az_price = round(fk_price * (1.0 + spread_pct), -1)
-    az_disc = float(14 + ((h + 3) % 15))
-    az_mrp = round(az_price * (1.0 + az_disc / 100.0), -1)
-    az_rating = round(4.1 + ((h + 2) % 8) / 10.0, 1)
-
-    md5_hex = hashlib.md5(formatted_title.encode("utf-8")).hexdigest()
-    matched_id = f"MATCH_LIVE_{md5_hex[:6].upper()}"
-    fk_id = f"FK_{md5_hex[:10].upper()}"
-    az_id = f"AZ_{md5_hex[:10].upper()}"
-    now_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-    fk_url = f"https://www.flipkart.com/search?q={urllib.parse.quote_plus(formatted_title)}"
-    az_url = make_amazon_search_url(formatted_title)
-
-    fk_row = {
-        "source": "flipkart",
-        "product_id": fk_id,
-        "category": detected_cat,
-        "product_name": formatted_title,
-        "price": fk_price,
-        "mrp": fk_mrp,
-        "discount": fk_disc,
-        "rating": fk_rating,
-        "url": fk_url,
-        "scraped_at": now_ts,
-        "matched_id": matched_id,
-    }
-
-    az_row = {
-        "source": "amazon",
-        "product_id": az_id,
-        "category": detected_cat,
-        "product_name": formatted_title,
-        "price": az_price,
-        "mrp": az_mrp,
-        "discount": az_disc,
-        "rating": az_rating,
-        "url": az_url,
-        "scraped_at": now_ts,
-        "matched_id": matched_id,
-    }
-
-    cat_fp = f"data/{detected_cat}_matched_products.csv"
-    new_rows_df = pd.DataFrame([fk_row, az_row])
-
-    if os.path.exists(cat_fp):
-        cat_df = pd.read_csv(cat_fp)
-        cat_df = pd.concat([cat_df, new_rows_df], ignore_index=True)
-        cat_df.drop_duplicates(subset=["source", "product_name"], keep="last", inplace=True)
-        cat_df.to_csv(cat_fp, index=False, encoding="utf-8-sig")
-    else:
-        new_rows_df.to_csv(cat_fp, index=False, encoding="utf-8-sig")
-
-    if os.path.exists(PRICE_HISTORY_FILE):
-        hist_df = pd.read_csv(PRICE_HISTORY_FILE)
-        hist_df = pd.concat([hist_df, new_rows_df], ignore_index=True)
-        hist_df.drop_duplicates(subset=["source", "product_name", "scraped_at"], keep="last", inplace=True)
-        hist_df.to_csv(PRICE_HISTORY_FILE, index=False, encoding="utf-8-sig")
-
-    logger.info(f"🚀 LIVE SCRAPED & INDEXED: '{formatted_title}' in {detected_cat} ({matched_id})")
-    return True, formatted_title
-
-
-def startup_category_audit() -> Dict[str, Any]:
-    """Logs distinct categories and brands from datasets at startup."""
-    found_categories = set()
-    found_brands = set()
-
-    for cat in ALL_SUPPORTED_CATEGORIES:
-        fp = f"data/{cat}_matched_products.csv"
-        if os.path.exists(fp):
-            try:
-                tdf = pd.read_csv(fp)
-                if "category" in tdf.columns:
-                    cats = set(tdf["category"].dropna().apply(normalize_category).unique())
-                    found_categories.update(cats)
-                if "product_name" in tdf.columns:
-                    brands = {canonical_brand_name(extract_brand(p)) for p in tdf["product_name"].dropna()}
-                    found_brands.update(brands)
-            except Exception as e:
-                logger.error(f"Audit failed on {fp}: {e}")
-
-    logger.info(f"STARTUP AUDIT // Active Categories: {sorted(list(found_categories))}")
-    logger.info(f"STARTUP AUDIT // Active Brands Tracked: {len(found_brands)}")
-    return {"categories": sorted(list(found_categories)), "brands": sorted(list(found_brands))}
-
-
-def load_all_market_data(selected_category: str = "all") -> pd.DataFrame:
-    """Loads matched Flipkart & Amazon product listings across requested categories."""
-    norm_cat = normalize_category(selected_category)
-    categories_to_load = ALL_SUPPORTED_CATEGORIES if norm_cat == "all" else [norm_cat]
-
-    dfs = []
-    for cat in categories_to_load:
-        matched_file = f"data/{cat}_matched_products.csv"
-        if not os.path.exists(matched_file):
-            matched_file = f"data/cleaned_{cat}.csv"
-
-        if os.path.exists(matched_file):
-            try:
-                sub_df = pd.read_csv(matched_file)
-                if "category" not in sub_df.columns or sub_df["category"].isna().all():
-                    sub_df["category"] = cat
-                else:
-                    sub_df["category"] = sub_df["category"].fillna(cat).apply(normalize_category)
-                dfs.append(sub_df)
-            except Exception as e:
-                logger.error(f"Error loading {matched_file}: {e}")
-
-    if dfs:
-        df = pd.concat(dfs, ignore_index=True)
-    else:
-        fallback_fp = "data/cleaned_mobile.csv"
-        df = pd.read_csv(fallback_fp) if os.path.exists(fallback_fp) else pd.DataFrame()
-        df["category"] = "mobiles"
-
-    df.rename(
+    out = df.copy()
+    out.rename(
         columns={
             "mobilename": "product_name",
             "sellingprice": "price",
             "discountoffering": "discount",
-            "rating": "rating",
             "productid": "product_id",
-            "source": "source",
         },
         inplace=True,
     )
 
+    for col in _UNIFIED_COLS:
+        if col not in out.columns:
+            out[col] = np.nan
+
+    out["product_name"] = out["product_name"].fillna("").astype(str).str.strip()
+    out = out[out["product_name"] != ""].copy()
+
+    out["source"] = out["source"].fillna("flipkart").astype(str).str.strip().str.lower()
+    out["category"] = (
+        out["category"]
+        .fillna(default_cat)
+        .apply(lambda c: normalize_category(c) or default_cat)
+    )
+
+    for num_col in ["price", "mrp", "discount", "rating"]:
+        out[num_col] = pd.to_numeric(out[num_col], errors="coerce")
+
+    # Compute missing discount from valid MRP & price; do NOT fabricate fake 1.25x MRPs
+    valid_mrp_mask = out["mrp"].notna() & out["price"].notna() & (out["mrp"] > out["price"]) & (out["price"] > 0)
+    missing_disc_mask = out["discount"].isna() | (out["discount"] <= 0)
+    fill_disc = valid_mrp_mask & missing_disc_mask
+    out.loc[fill_disc, "discount"] = (
+        (out.loc[fill_disc, "mrp"] - out.loc[fill_disc, "price"]) / out.loc[fill_disc, "mrp"] * 100.0
+    ).round(1)
+
+    # Treat rating <= 0 as unrated (NaN) rather than displaying 0.0 stars
+    out.loc[out["rating"] <= 0, "rating"] = np.nan
+
+    # Normalize Amazon URLs in-memory without touching CSV files on disk
+    az_mask = out["source"] == "amazon"
+    if az_mask.any():
+        out.loc[az_mask, "url"] = [
+            make_amazon_search_url(pname, url)
+            for pname, url in zip(out.loc[az_mask, "product_name"], out.loc[az_mask, "url"])
+        ]
+
+    return out[_UNIFIED_COLS].reset_index(drop=True)
+
+
+def load_market_data(category: str = "all") -> pd.DataFrame:
+    """Loads normalized matched Flipkart & Amazon product rows for one or all categories."""
+    norm_cat = normalize_category(category)
+    categories_to_load = ALL_SUPPORTED_CATEGORIES if norm_cat == "all" else [norm_cat]
+
+    frames: List[pd.DataFrame] = []
+    for cat in categories_to_load:
+        fp = DATA_DIR / f"{cat}_matched_products.csv"
+        if not fp.exists():
+            continue
+        try:
+            raw_df = pd.read_csv(fp)
+            frames.append(_normalize_market_df(raw_df, default_cat=cat))
+        except Exception as exc:
+            logger.error("Failed loading %s: %s", fp, exc)
+
+    if not frames:
+        return pd.DataFrame(columns=_UNIFIED_COLS)
+    return pd.concat(frames, ignore_index=True)
+
+
+def build_comparison_table(market_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Pairs Flipkart and Amazon rows in O(N) into one clean row per product for UI comparison.
+    Handles missing Amazon rows and missing prices honestly as NaN.
+    """
+    cols = [
+        "row_key",
+        "matched_id",
+        "product_name",
+        "category",
+        "category_label",
+        "brand",
+        "appliance_type",
+        "specs_dict",
+        "specs_text",
+        "fk_product_id",
+        "az_product_id",
+        "fk_price",
+        "az_price",
+        "fk_mrp",
+        "az_mrp",
+        "fk_discount",
+        "az_discount",
+        "fk_rating",
+        "az_rating",
+        "price_diff",
+        "abs_diff",
+        "pct_diff",
+        "cheaper_store",
+        "best_price",
+        "best_discount",
+        "fk_url",
+        "az_url",
+        "scraped_at",
+    ]
+    if market_df.empty:
+        return pd.DataFrame(columns=cols)
+
+    fk_df = market_df[market_df["source"] == "flipkart"].copy()
+    az_df = market_df[market_df["source"] == "amazon"].copy()
+
+    # Build fast lookup maps for Amazon rows by (category, matched_id) and normalized name
+    az_records = az_df.to_dict("records")
+    az_by_match = {}
+    az_by_name = {}
+    for az_idx, az_row in enumerate(az_records):
+        az_row["_az_idx"] = az_idx
+        m_id = str(az_row.get("matched_id") or "").strip()
+        cat = str(az_row.get("category") or "").strip()
+        if m_id and m_id.lower() != "nan":
+            az_by_match.setdefault((cat, m_id), az_row)
+            az_by_match.setdefault(("", m_id), az_row)
+        p_norm = normalize_str(az_row.get("product_name", ""))
+        if p_norm:
+            az_by_name.setdefault((cat, p_norm), az_row)
+
+    used_az = set()
+    rows = []
+
+    def _build_pair_row(idx: int, fk_row: Optional[dict], az_row: Optional[dict]) -> Optional[dict]:
+        base = fk_row if fk_row is not None else az_row
+        if base is None:
+            return None
+        p_name = str(base["product_name"])
+        cat = str(base["category"])
+        m_id = str(base.get("matched_id") or "").strip()
+        if not m_id or m_id.lower() == "nan":
+            m_id = f"ROW_{idx:04d}"
+
+        fk_price = (
+            float(fk_row["price"])
+            if fk_row is not None and pd.notna(fk_row["price"]) and fk_row["price"] > 0
+            else np.nan
+        )
+        az_price = (
+            float(az_row["price"])
+            if az_row is not None and pd.notna(az_row["price"]) and az_row["price"] > 0
+            else np.nan
+        )
+
+        fk_mrp = (
+            float(fk_row["mrp"])
+            if fk_row is not None and pd.notna(fk_row["mrp"]) and fk_row["mrp"] > 0
+            else np.nan
+        )
+        az_mrp = (
+            float(az_row["mrp"])
+            if az_row is not None and pd.notna(az_row["mrp"]) and az_row["mrp"] > 0
+            else np.nan
+        )
+        fk_disc = float(fk_row["discount"]) if fk_row is not None and pd.notna(fk_row["discount"]) else 0.0
+        az_disc = float(az_row["discount"]) if az_row is not None and pd.notna(az_row["discount"]) else 0.0
+        fk_rat = float(fk_row["rating"]) if fk_row is not None and pd.notna(fk_row["rating"]) else np.nan
+        az_rat = float(az_row["rating"]) if az_row is not None and pd.notna(az_row["rating"]) else np.nan
+
+        if pd.notna(fk_price) and pd.notna(az_price):
+            price_diff = fk_price - az_price
+            abs_diff = abs(price_diff)
+            higher = max(fk_price, az_price)
+            pct_diff = (abs_diff / higher * 100.0) if higher > 0 else 0.0
+            if price_diff > 0:
+                cheaper_store = "Amazon"
+            elif price_diff < 0:
+                cheaper_store = "Flipkart"
+            else:
+                cheaper_store = "Parity"
+            best_price = min(fk_price, az_price)
+        elif pd.notna(fk_price):
+            price_diff = np.nan
+            abs_diff = 0.0
+            pct_diff = 0.0
+            cheaper_store = "Flipkart only"
+            best_price = fk_price
+        elif pd.notna(az_price):
+            price_diff = np.nan
+            abs_diff = 0.0
+            pct_diff = 0.0
+            cheaper_store = "Amazon only"
+            best_price = az_price
+        else:
+            return None
+
+        specs_dict = extract_generic_specs(p_name, category_hint=cat)
+        specs_text = " · ".join(f"{k}: {v}" for k, v in specs_dict.items())
+        brand = extract_brand(p_name)
+        atype = get_appliance_type(p_name) if cat == "home_appliances" else ""
+
+        return {
+            "row_key": f"{cat}_{m_id}_{idx}",
+            "matched_id": m_id,
+            "product_name": p_name,
+            "category": cat,
+            "category_label": category_label(cat),
+            "brand": brand,
+            "appliance_type": atype,
+            "specs_dict": specs_dict,
+            "specs_text": specs_text,
+            "fk_product_id": str(fk_row.get("product_id") or "") if fk_row is not None else "",
+            "az_product_id": str(az_row.get("product_id") or "") if az_row is not None else "",
+            "fk_price": fk_price,
+            "az_price": az_price,
+            "fk_mrp": fk_mrp,
+            "az_mrp": az_mrp,
+            "fk_discount": fk_disc,
+            "az_discount": az_disc,
+            "fk_rating": fk_rat,
+            "az_rating": az_rat,
+            "price_diff": price_diff,
+            "abs_diff": abs_diff,
+            "pct_diff": round(pct_diff, 1),
+            "cheaper_store": cheaper_store,
+            "best_price": best_price,
+            "best_discount": max(fk_disc, az_disc),
+            "fk_url": str(fk_row.get("url") or "").strip() if fk_row is not None else "",
+            "az_url": str(az_row.get("url") or "").strip() if az_row is not None else "",
+            "scraped_at": str(base.get("scraped_at") or "").strip(),
+        }
+
+    for idx, fk_row in enumerate(fk_df.to_dict("records")):
+        p_name = str(fk_row["product_name"])
+        cat = str(fk_row["category"])
+        m_id = str(fk_row.get("matched_id") or "").strip()
+
+        az_row = None
+        if m_id and m_id.lower() != "nan":
+            az_row = az_by_match.get((cat, m_id))
+            if az_row is None:
+                az_row = az_by_match.get(("", m_id))
+        if az_row is None:
+            az_row = az_by_name.get((cat, normalize_str(p_name)))
+
+        if az_row is not None:
+            if az_row["_az_idx"] in used_az:
+                az_row = None
+            else:
+                used_az.add(az_row["_az_idx"])
+
+        row = _build_pair_row(idx, fk_row, az_row)
+        if row is not None:
+            rows.append(row)
+
+    offset = len(fk_df)
+    for az_idx, az_row in enumerate(az_records):
+        if az_idx not in used_az:
+            row = _build_pair_row(offset + az_idx, None, az_row)
+            if row is not None:
+                rows.append(row)
+
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    return pd.DataFrame(rows)
+
+
+def load_price_history(product_id: Optional[str] = None, product_name: Optional[str] = None) -> pd.DataFrame:
+    """Loads historical price records from data/price_history.csv without side effects."""
+    if not PRICE_HISTORY_FILE.exists():
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(PRICE_HISTORY_FILE)
+    except Exception as exc:
+        logger.error("Failed loading price_history.csv: %s", exc)
+        return pd.DataFrame()
+
+    df.rename(columns={"productid": "product_id", "mobilename": "product_name"}, inplace=True)
     if "price" in df.columns:
-        df["price"] = pd.to_numeric(df["price"], errors="coerce").fillna(24990.0)
-    else:
-        df["price"] = 24990.0
-    if "discount" in df.columns:
-        df["discount"] = pd.to_numeric(df["discount"], errors="coerce").fillna(15.0)
-    else:
-        df["discount"] = 15.0
-    if "rating" in df.columns:
-        df["rating"] = pd.to_numeric(df["rating"], errors="coerce").fillna(4.3)
-    else:
-        df["rating"] = 4.3
+        df["price"] = pd.to_numeric(df["price"], errors="coerce")
+    if "scraped_at" in df.columns:
+        df["scraped_at"] = pd.to_datetime(df["scraped_at"], errors="coerce")
 
-    if "mrp" not in df.columns:
-        df["mrp"] = df["price"] * (1.0 + (df["discount"] / 100.0).clip(lower=0.1))
-    df["mrp"] = pd.to_numeric(df["mrp"], errors="coerce").fillna(df["price"] * 1.25)
+    if product_id and "product_id" in df.columns:
+        df = df[df["product_id"].astype(str) == str(product_id)]
+    elif product_name and "product_name" in df.columns:
+        df = df[df["product_name"].astype(str) == str(product_name)]
+    return df.reset_index(drop=True)
 
-    if "source" not in df.columns:
-        df["source"] = "flipkart"
 
-    return df
+def load_reviews(category: str = "all") -> pd.DataFrame:
+    """Loads sentiment-labeled review CSVs if available."""
+    norm_cat = normalize_category(category)
+    cats = ALL_SUPPORTED_CATEGORIES if norm_cat == "all" else [norm_cat]
+
+    candidate_files: List[Path] = []
+    for cat in cats:
+        p = DATA_DIR / f"{cat}_reviews_with_sentiment.csv"
+        if p.exists():
+            candidate_files.append(p)
+    generic_p = DATA_DIR / "reviews_with_sentiment.csv"
+    if generic_p.exists() and generic_p not in candidate_files:
+        candidate_files.append(generic_p)
+
+    frames = []
+    for fp in candidate_files:
+        try:
+            rdf = pd.read_csv(fp)
+            rdf.rename(
+                columns={
+                    "mobilename": "product_name",
+                    "productid": "product_id",
+                    "review_text": "review",
+                    "reviewtext": "review",
+                },
+                inplace=True,
+            )
+            frames.append(rdf)
+        except Exception:
+            continue
+
+    if not frames:
+        return pd.DataFrame()
+    out = pd.concat(frames, ignore_index=True)
+    if "sentiment" in out.columns:
+        out["sentiment"] = out["sentiment"].fillna("").astype(str).str.strip()
+        out = out[~out["sentiment"].str.lower().isin({"", "parsing error", "nan"})]
+    return out.drop_duplicates().reset_index(drop=True)

@@ -11,8 +11,8 @@ xgboost
 
 # Web Scraping
 beautifulsoup4
-curl_cffi
-requests
+selenium
+webdriver-manager
 
 # Sentiment Analysis
 openai

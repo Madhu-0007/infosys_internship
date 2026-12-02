@@ -1,10 +1,10 @@
 """
-product.py — Lean multi-category e-commerce scraper (Flipkart & Amazon).
+product.py — Multi-category e-commerce scraper (Flipkart & Amazon).
 
-Uses curl_cffi (with requests fallback) and BeautifulSoup4 to scrape real
-product listings, respects anti-bot/CAPTCHA/PoW gates immediately, and stores
-results using the unified schema in data/{category}_matched_products.csv and
-data/price_history.csv.
+Uses undetected-chromedriver (falling back to Selenium Chrome) and
+BeautifulSoup4 to scrape real product listings, respects anti-bot/CAPTCHA/PoW
+gates immediately, and stores results using the unified schema in
+data/{category}_matched_products.csv and data/price_history.csv.
 
 Usage:
     python product.py --category mobiles --pages 2
@@ -24,13 +24,21 @@ from urllib.parse import parse_qs, quote_plus, urlencode, urlparse, urlunparse
 from bs4 import BeautifulSoup
 import numpy as np
 import pandas as pd
+from selenium.common.exceptions import WebDriverException
 
 try:
-    from curl_cffi import requests as http_requests
-    USE_CURL_CFFI = True
+    import undetected_chromedriver as uc
+    USE_UNDETECTED = True
+    HAS_WDM = False
 except ImportError:
-    import requests as http_requests
-    USE_CURL_CFFI = False
+    from selenium import webdriver
+    USE_UNDETECTED = False
+    try:
+        from selenium.webdriver.chrome.service import Service as ChromeService
+        from webdriver_manager.chrome import ChromeDriverManager
+        HAS_WDM = True
+    except ImportError:
+        HAS_WDM = False
 
 from config.categories import CATEGORIES, DEFAULT_LISTING_PAGES, DEFAULT_OUTPUT_DIR
 import matcher
@@ -46,17 +54,18 @@ PRICE_HISTORY_COLUMNS = [
     "price", "mrp", "discount", "rating", "url", "scraped_at",
 ]
 
-MIN_DELAY = 1.2
-MAX_DELAY = 2.8
-MAX_RETRIES = 2
+MIN_DELAY = 2.0
+MAX_DELAY = 6.0
+MAX_RETRIES = 3
 
-DEFAULT_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "en-IN,en;q=0.9",
-}
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15",
+]
 
 ACCESSORY_KEYWORDS = (
     "back cover", "flip cover", "phone case", "mobile cover", "tempered glass",
@@ -174,31 +183,56 @@ def _is_relevant_product(title: str, price: float, category: str) -> bool:
     return True
 
 
-def _create_session():
-    """Create HTTP session using curl_cffi Chrome impersonation or requests."""
-    if USE_CURL_CFFI:
-        return http_requests.Session(impersonate="chrome")
-    session = http_requests.Session()
-    session.headers.update(DEFAULT_HEADERS)
-    return session
+def create_driver():
+    """Create Selenium Chrome driver (matching original browser-based scraper)."""
+    user_agent = random.choice(USER_AGENTS)
+    if USE_UNDETECTED:
+        options = uc.ChromeOptions()
+        options.add_argument("--headless=new")
+        options.add_argument("--disable-gpu")
+        options.add_argument("--no-sandbox")
+        options.add_argument("--disable-dev-shm-usage")
+        options.add_argument(f"--user-agent={user_agent}")
+        return uc.Chrome(options=options)
+
+    options = webdriver.ChromeOptions()
+    options.add_argument("--headless=new")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument(f"--user-agent={user_agent}")
+    options.add_experimental_option("excludeSwitches", ["enable-logging"])
+    try:
+        return webdriver.Chrome(options=options)
+    except Exception as err:
+        if HAS_WDM:
+            logging.info("Built-in Selenium driver failed (%s), trying ChromeDriverManager...", err)
+            return webdriver.Chrome(
+                service=ChromeService(ChromeDriverManager().install()),
+                options=options,
+            )
+        raise
 
 
-def fetch_page(session, url: str) -> Tuple[Optional[str], bool]:
-    """Fetch URL with retries. Returns (html, is_blocked)."""
+def fetch_page(driver, url: str) -> Tuple[Optional[str], bool]:
+    """Load URL in Selenium Chrome with retries. Returns (html, is_blocked)."""
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            resp = session.get(url, timeout=20)
-            html = resp.text or ""
+            driver.get(url)
+            random_delay()
+            html = driver.page_source or ""
             has_cards = ('data-id="' in html) or ("s-search-result" in html)
-            if is_blocked_response(resp.status_code, html, has_cards=has_cards):
+            if is_blocked_response(200, html, has_cards=has_cards):
                 return html, True
-            if resp.status_code == 200 and html:
+            if html:
                 return html, False
-            logging.warning(f"HTTP {resp.status_code} for {url}")
-        except Exception as err:
-            logging.warning(f"Request error (attempt {attempt}/{MAX_RETRIES}) for {url}: {err}")
-        if attempt < MAX_RETRIES:
-            time.sleep(1.5 * attempt)
+        except WebDriverException as err:
+            wait_time = 2 ** attempt + random.uniform(0, 1)
+            logging.warning(
+                "Page load failed (attempt %d/%d) for %s: %s. Retrying in %.1fs...",
+                attempt, MAX_RETRIES, url, err, wait_time,
+            )
+            time.sleep(wait_time)
     return None, False
 
 
@@ -279,14 +313,14 @@ def parse_flipkart_html(html: str, category: str, scraped_at: str) -> List[Dict]
 
 
 def scrape_listings(
-    category: str, pages: int = DEFAULT_LISTING_PAGES, session=None
+    category: str, pages: int = DEFAULT_LISTING_PAGES, driver=None
 ) -> Tuple[List[Dict], bool]:
     """Scrape Flipkart product listings across configured queries for a category."""
     config = CATEGORIES[category]
     queries = config.get("search_queries") or [category]
     scraped_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    own_session = session is None
-    session = session or _create_session()
+    own_driver = driver is None
+    driver = driver or create_driver()
 
     seen_pids = set()
     rows = []
@@ -299,7 +333,7 @@ def scrape_listings(
             for page in range(1, pages + 1):
                 url = f"https://www.flipkart.com/search?q={quote_plus(query)}&page={page}"
                 logging.info(f"[{category}] Flipkart '{query}' page {page}")
-                html, is_blk = fetch_page(session, url)
+                html, is_blk = fetch_page(driver, url)
                 if is_blk:
                     logging.warning(f"[{category}] Flipkart anti-bot gate detected — stopping.")
                     blocked = True
@@ -314,10 +348,9 @@ def scrape_listings(
                     if row["product_id"] not in seen_pids:
                         seen_pids.add(row["product_id"])
                         rows.append(row)
-                random_delay()
     finally:
-        if own_session and hasattr(session, "close"):
-            session.close()
+        if own_driver and driver is not None:
+            driver.quit()
 
     logging.info(f"[{category}] Scraped {len(rows)} unique Flipkart products.")
     return rows, blocked
@@ -379,14 +412,14 @@ def parse_amazon_html(html: str, category: str, scraped_at: str) -> List[Dict]:
 
 
 def scrape_amazon_listings(
-    category: str, pages: int = DEFAULT_LISTING_PAGES, session=None
+    category: str, pages: int = DEFAULT_LISTING_PAGES, driver=None
 ) -> Tuple[List[Dict], bool]:
     """Scrape Amazon.in listings; immediately stops if an anti-bot/PoW gate appears."""
     config = CATEGORIES[category]
     url_template = config["amazon_search_url_template"]
     scraped_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    own_session = session is None
-    session = session or _create_session()
+    own_driver = driver is None
+    driver = driver or create_driver()
 
     rows = []
     seen_asins = set()
@@ -396,7 +429,7 @@ def scrape_amazon_listings(
         for page in range(1, pages + 1):
             url = url_template.format(page)
             logging.info(f"[{category}] Amazon page {page}")
-            html, is_blk = fetch_page(session, url)
+            html, is_blk = fetch_page(driver, url)
             if is_blk:
                 logging.warning(
                     f"[{category}] Amazon anti-bot / PoW challenge detected — "
@@ -414,10 +447,9 @@ def scrape_amazon_listings(
                 if row["product_id"] not in seen_asins:
                     seen_asins.add(row["product_id"])
                     rows.append(row)
-            random_delay()
     finally:
-        if own_session and hasattr(session, "close"):
-            session.close()
+        if own_driver and driver is not None:
+            driver.quit()
 
     logging.info(f"[{category}] Scraped {len(rows)} unique Amazon products (blocked={blocked}).")
     return rows, blocked
@@ -539,19 +571,19 @@ def main(category: Optional[str] = None, all_categories: bool = False, pages: Op
     else:
         categories = ["mobiles"]
 
-    session = _create_session()
+    driver = create_driver()
     amazon_blocked_globally = False
     summary = {}
 
     try:
         for cat in categories:
-            fk_rows, fk_blocked = scrape_listings(cat, pages=pages_count, session=session)
+            fk_rows, fk_blocked = scrape_listings(cat, pages=pages_count, driver=driver)
             fk_df = _prepare_df(fk_rows)
 
             if amazon_blocked_globally:
                 az_rows, az_blocked = [], True
             else:
-                az_rows, az_blocked = scrape_amazon_listings(cat, pages=pages_count, session=session)
+                az_rows, az_blocked = scrape_amazon_listings(cat, pages=pages_count, driver=driver)
                 if az_blocked:
                     amazon_blocked_globally = True
             az_df = _prepare_df(az_rows)
@@ -578,8 +610,8 @@ def main(category: Optional[str] = None, all_categories: bool = False, pages: Op
                 "amazon_blocked": az_blocked,
             }
     finally:
-        if hasattr(session, "close"):
-            session.close()
+        if driver is not None:
+            driver.quit()
 
     return summary
 

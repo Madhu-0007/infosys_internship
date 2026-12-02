@@ -5,7 +5,7 @@ An interactive dual-platform (**Flipkart vs Amazon**) competitor intelligence da
 ## Architecture
 
 ```
-product.py (curl_cffi / requests + BS4) + matcher.py
+product.py (Selenium Chrome + BS4) + matcher.py
         │
         ▼
 data/*_matched_products.csv  &  data/price_history.csv

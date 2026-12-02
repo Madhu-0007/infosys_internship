@@ -1,0 +1,163 @@
+{
+  "best_model": "XGBRegressor",
+  "best_metrics": {
+    "model": "XGBRegressor",
+    "mae": 9661.87,
+    "rmse": 25309.67,
+    "mape": 18.48,
+    "r2": 0.7659,
+    "fit_time_s": 0.378,
+    "is_best": true
+  },
+  "comparison": [
+    {
+      "model": "XGBRegressor",
+      "mae": 9661.87,
+      "rmse": 25309.67,
+      "mape": 18.48,
+      "r2": 0.7659,
+      "fit_time_s": 0.378,
+      "is_best": true
+    },
+    {
+      "model": "RandomForestRegressor",
+      "mae": 9991.1,
+      "rmse": 28310.11,
+      "mape": 19.74,
+      "r2": 0.7071,
+      "fit_time_s": 1.276,
+      "is_best": false
+    },
+    {
+      "model": "ExtraTreesRegressor",
+      "mae": 10595.2,
+      "rmse": 26505.63,
+      "mape": 19.74,
+      "r2": 0.7432,
+      "fit_time_s": 0.935,
+      "is_best": false
+    },
+    {
+      "model": "Ridge",
+      "mae": 10461.95,
+      "rmse": 21676.03,
+      "mape": 19.75,
+      "r2": 0.8283,
+      "fit_time_s": 0.053,
+      "is_best": false
+    },
+    {
+      "model": "GradientBoostingRegressor",
+      "mae": 9993.8,
+      "rmse": 28133.05,
+      "mape": 20.02,
+      "r2": 0.7107,
+      "fit_time_s": 0.549,
+      "is_best": false
+    },
+    {
+      "model": "HistGradientBoostingRegressor",
+      "mae": 11083.45,
+      "rmse": 28908.73,
+      "mape": 20.03,
+      "r2": 0.6946,
+      "fit_time_s": 2.609,
+      "is_best": false
+    }
+  ],
+  "n_samples": 261,
+  "n_unique_models": 119,
+  "cv_strategy": "5-Fold GroupKFold (by canonical model)",
+  "target": "price (log1p transformed)",
+  "features_used": [
+    "category",
+    "source",
+    "brand",
+    "storage_type",
+    "appliance_type",
+    "rating",
+    "ram_gb",
+    "storage_gb",
+    "cpu_tier",
+    "is_perf_cpu",
+    "is_core_ultra",
+    "gpu_vram_gb",
+    "rtx_num",
+    "has_dedicated_gpu",
+    "is_chromebook",
+    "is_gaming",
+    "is_flagship_laptop",
+    "is_business_laptop",
+    "is_oled",
+    "is_touch_flip",
+    "is_copilot",
+    "is_iphone",
+    "is_pro_max",
+    "is_pro_mobile",
+    "is_5g",
+    "is_edge_fe",
+    "is_budget_mobile",
+    "cap_kg",
+    "cap_lit",
+    "cap_ton",
+    "energy_stars",
+    "is_inverter",
+    "is_front_load",
+    "is_top_load",
+    "is_double_triple"
+  ],
+  "categorical_features": [
+    "category",
+    "source",
+    "brand",
+    "storage_type",
+    "appliance_type"
+  ],
+  "numeric_features": [
+    "rating",
+    "ram_gb",
+    "storage_gb",
+    "cpu_tier",
+    "is_perf_cpu",
+    "is_core_ultra",
+    "gpu_vram_gb",
+    "rtx_num",
+    "has_dedicated_gpu",
+    "is_chromebook",
+    "is_gaming",
+    "is_flagship_laptop",
+    "is_business_laptop",
+    "is_oled",
+    "is_touch_flip",
+    "is_copilot",
+    "is_iphone",
+    "is_pro_max",
+    "is_pro_mobile",
+    "is_5g",
+    "is_edge_fe",
+    "is_budget_mobile",
+    "cap_kg",
+    "cap_lit",
+    "cap_ton",
+    "energy_stars",
+    "is_inverter",
+    "is_front_load",
+    "is_top_load",
+    "is_double_triple"
+  ],
+  "categories": [
+    "home_appliances",
+    "laptops",
+    "mobiles"
+  ],
+  "optional_models_unavailable": [
+    "lightgbm",
+    "catboost"
+  ],
+  "saved_files": [
+    "models/best_price_model.pkl",
+    "models/xgboost_price_model.json"
+  ],
+  "notes": "XGBRegressor achieved the lowest cross-validated MAPE (18.48%) and MAE (\u20b99,662) under leak-free 5-Fold GroupKFold (by canonical model). Note: Ridge achieved the highest R\u00b2 (0.8283) and lowest RMSE (\u20b921,676) due to smooth log-linear extrapolation on ultra-high-end laptops.",
+  "trained_at": "2026-12-02 09:46:58 UTC"
+}

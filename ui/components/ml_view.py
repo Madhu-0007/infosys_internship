@@ -137,11 +137,13 @@ def render_ml_view(comp_df: pd.DataFrame, market_df: pd.DataFrame) -> None:
                     d_pct = pred.get("delta_pct")
                     d_amt = pred.get("delta_amount")
                     if d_pct is not None and d_amt is not None:
+                        d_amt_f = float(d_amt)
+                        d_sign = "+" if d_amt_f >= 0 else "-"
                         st.metric(
                             "Difference vs fair price",
                             f"{d_pct:+.1f}%",
-                            delta=f"₹{d_amt:+,.0f}",
-                            delta_color="inverse",
+                            delta=f"{d_sign}₹{abs(d_amt_f):,.0f}",
+                            delta_color="normal",
                         )
                     else:
                         st.metric("Difference vs fair price", "Enter listing price")
@@ -228,11 +230,11 @@ def render_ml_view(comp_df: pd.DataFrame, market_df: pd.DataFrame) -> None:
         if not scored.empty and "delta_pct" in scored.columns:
             deals = (
                 scored[scored["deal_verdict"].isin(["GREAT DEAL", "GOOD VALUE"])]
-                .sort_values("delta_pct", ascending=True)
+                .sort_values("delta_pct", ascending=False)
                 .head(15)
             )
             if deals.empty:
-                deals = scored.sort_values("delta_pct", ascending=True).head(10)
+                deals = scored.sort_values("delta_pct", ascending=False).head(10)
             show_cols = [c for c in ["product_name", "category", "source", "price", "predicted_price", "delta_pct", "deal_verdict"] if c in deals.columns]
             st.dataframe(
                 deals[show_cols],

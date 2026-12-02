@@ -38,28 +38,21 @@ def init_app_state() -> None:
     """Initializes non-widget session state keys once per session."""
     st.session_state.setdefault("watchlist", set())
     st.session_state.setdefault("selected_row_key", None)
+    st.session_state.setdefault("_filter_gen", 0)
+    st.session_state.setdefault("_cat_gen", 0)
 
 
 def _reset_filters() -> None:
-    """Resets all filter widgets cleanly via callback before rerun."""
-    for key in [
-        "search_query",
-        "cat_filter",
-        "filter_brands",
-        "filter_appliance_types",
-        "winner_filter",
-        "sort_by",
-        "watchlist_only",
-        "price_range",
-        "catalog_page",
-    ]:
-        st.session_state.pop(key, None)
+    """Resets all filter widgets cleanly by advancing widget key generation."""
+    st.session_state["_filter_gen"] = st.session_state.get("_filter_gen", 0) + 1
+    st.session_state["_cat_gen"] = st.session_state.get("_cat_gen", 0) + 1
+    st.session_state.pop("catalog_page", None)
 
 
 def _on_category_change() -> None:
     """Clears category-specific sub-filters and resets pagination when category switches."""
-    for key in ["filter_brands", "filter_appliance_types", "price_range", "catalog_page"]:
-        st.session_state.pop(key, None)
+    st.session_state["_cat_gen"] = st.session_state.get("_cat_gen", 0) + 1
+    st.session_state.pop("catalog_page", None)
 
 
 def _matches_search(row: dict, query: str) -> bool:
@@ -104,6 +97,9 @@ def _matches_search(row: dict, query: str) -> bool:
 def render_filter_bar(comp_df: pd.DataFrame) -> pd.DataFrame:
     """Renders interactive filters and returns the filtered and sorted comparison DataFrame."""
     init_app_state()
+    fgen = st.session_state["_filter_gen"]
+    cgen = st.session_state["_cat_gen"]
+    sub_suffix = f"{fgen}_{cgen}"
 
     with st.container(border=True):
         c_search, c_cat, c_watch = st.columns([2.2, 2.2, 0.9], vertical_alignment="center")
@@ -115,8 +111,7 @@ def render_filter_bar(comp_df: pd.DataFrame) -> pd.DataFrame:
                     type="search",
                     placeholder="Search model, brand, or spec (e.g. iPhone 16, Ryzen 5, 1.5 Ton)...",
                     label_visibility="collapsed",
-                    key="search_query",
-                    persist_state="page",
+                    key=f"search_query_{fgen}",
                 )
                 or ""
             ).strip()
@@ -127,9 +122,8 @@ def render_filter_bar(comp_df: pd.DataFrame) -> pd.DataFrame:
                 options=CATEGORY_OPTIONS,
                 default="All",
                 label_visibility="collapsed",
-                key="cat_filter",
+                key=f"cat_filter_{fgen}",
                 on_change=_on_category_change,
-                persist_state="page",
             )
             selected_cat_label = cat_choice or "All"
             selected_cat_slug = _CATEGORY_TO_SLUG[selected_cat_label]
@@ -139,8 +133,7 @@ def render_filter_bar(comp_df: pd.DataFrame) -> pd.DataFrame:
             watchlist_only = st.toggle(
                 f"Watchlist ({watch_cnt})",
                 value=False,
-                key="watchlist_only",
-                persist_state="page",
+                key=f"watchlist_only_{fgen}",
             )
 
         # Slice by category first so sub-filters adapt cleanly
@@ -158,8 +151,7 @@ def render_filter_bar(comp_df: pd.DataFrame) -> pd.DataFrame:
                     "Appliance type",
                     options=ordered_types,
                     placeholder="All appliance types",
-                    key="filter_appliance_types",
-                    persist_state="page",
+                    key=f"filter_appliance_types_{sub_suffix}",
                 )
             else:
                 avail_brands = sorted(
@@ -170,8 +162,7 @@ def render_filter_bar(comp_df: pd.DataFrame) -> pd.DataFrame:
                     "Brand",
                     options=avail_brands,
                     placeholder="All brands",
-                    key="filter_brands",
-                    persist_state="page",
+                    key=f"filter_brands_{sub_suffix}",
                 )
 
         with c_win:
@@ -179,8 +170,7 @@ def render_filter_bar(comp_df: pd.DataFrame) -> pd.DataFrame:
                 "Cheaper platform",
                 options=WINNER_OPTIONS,
                 index=0,
-                key="winner_filter",
-                persist_state="page",
+                key=f"winner_filter_{fgen}",
             )
 
         with c_price:
@@ -188,11 +178,11 @@ def render_filter_bar(comp_df: pd.DataFrame) -> pd.DataFrame:
             if not valid_prices.empty and float(valid_prices.max()) > float(valid_prices.min()):
                 p_min = int(valid_prices.min() // 500 * 500)
                 p_max = int(((valid_prices.max() // 500) + 1) * 500)
-                # Clamp stored range if category switched
-                if "price_range" in st.session_state:
-                    cur_lo, cur_hi = st.session_state["price_range"]
+                price_key = f"price_range_{sub_suffix}"
+                if price_key in st.session_state:
+                    cur_lo, cur_hi = st.session_state[price_key]
                     if cur_lo < p_min or cur_hi > p_max or cur_lo > cur_hi:
-                        st.session_state.pop("price_range", None)
+                        st.session_state.pop(price_key, None)
                 price_lo, price_hi = st.slider(
                     "Price range (₹)",
                     min_value=p_min,
@@ -200,8 +190,7 @@ def render_filter_bar(comp_df: pd.DataFrame) -> pd.DataFrame:
                     value=(p_min, p_max),
                     step=500,
                     format="₹%d",
-                    key="price_range",
-                    persist_state="page",
+                    key=price_key,
                 )
             else:
                 p_min, p_max = 0, 0
@@ -212,8 +201,7 @@ def render_filter_bar(comp_df: pd.DataFrame) -> pd.DataFrame:
                 "Sort by",
                 options=SORT_OPTIONS,
                 index=0,
-                key="sort_by",
-                persist_state="page",
+                key=f"sort_by_{fgen}",
             )
 
         has_active_filter = bool(

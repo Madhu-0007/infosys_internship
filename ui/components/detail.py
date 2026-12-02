@@ -105,7 +105,7 @@ def render_product_detail(row: dict) -> None:
             "Flipkart price",
             f"₹{float(fk_price):,.0f}" if has_fk else "Unavailable",
             delta=fk_delta,
-            delta_color="normal" if fk_delta else "off",
+            delta_color="inverse" if fk_delta else "off",
             border=True,
         )
     with c2:
@@ -114,7 +114,7 @@ def render_product_detail(row: dict) -> None:
             "Amazon price",
             f"₹{float(az_price):,.0f}" if has_az else "Not paired",
             delta=az_delta,
-            delta_color="normal" if az_delta else "off",
+            delta_color="inverse" if az_delta else "off",
             border=True,
         )
     with c3:
@@ -164,11 +164,13 @@ def render_product_detail(row: dict) -> None:
                 d_pct = pred.get("delta_pct")
                 d_amt = pred.get("delta_amount")
                 if d_pct is not None and d_amt is not None:
+                    d_amt_f = float(d_amt)
+                    d_sign = "+" if d_amt_f >= 0 else "-"
                     st.metric(
                         "Price vs fair estimate",
                         f"{d_pct:+.1f}%",
-                        delta=f"₹{d_amt:+,.0f}",
-                        delta_color="inverse",
+                        delta=f"{d_sign}₹{abs(d_amt_f):,.0f}",
+                        delta_color="normal",
                     )
                 else:
                     st.metric("Price vs fair estimate", "—")

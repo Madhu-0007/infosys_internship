@@ -1,12 +1,11 @@
 """
-ui/components/ml_view.py — Interactive ML price predictor, deal evaluator, and model benchmark view.
+ui/components/ml_view.py — Interactive XGBoost fair-price predictor, deal evaluator, and metrics view.
 """
 import pandas as pd
 import streamlit as st
 
 import core.analytics as analytics
 from core.brands import category_label
-from ui.charts import chart_ml_benchmark
 
 
 def _verdict_badge(verdict: str) -> str:
@@ -43,9 +42,9 @@ def _score_catalog_cached(market_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def render_ml_view(comp_df: pd.DataFrame, market_df: pd.DataFrame) -> None:
-    """Renders interactive ML price prediction, deal evaluation, and model benchmark comparison."""
-    if not hasattr(analytics, "get_model_benchmark") or not hasattr(analytics, "predict_product_price"):
-        st.info("ML pricing module is not available yet. Run `forecasting.py --all` to train and export models.")
+    """Renders interactive XGBoost price prediction, deal evaluation, and model performance."""
+    if not hasattr(analytics, "get_model_metrics") or not hasattr(analytics, "predict_product_price"):
+        st.info("ML pricing module is not available yet. Run `python forecasting.py --all` to train the model.")
         return
 
     # 1. Interactive Price Predictor & Deal Evaluator
@@ -157,66 +156,36 @@ def render_ml_view(comp_df: pd.DataFrame, market_df: pd.DataFrame) -> None:
         else:
             st.warning("Enter a product title to generate an ML price prediction.")
 
-    # 2. Model Benchmark Comparison
-    bench = analytics.get_model_benchmark()
+    # 2. Trained XGBoost Model Performance
+    meta = analytics.get_model_metrics()
     with st.container(border=True):
-        st.subheader("Model benchmark: XGBoost vs alternative models")
-        best_m = bench.get("best_metrics") or {}
-        if best_m:
+        st.subheader("XGBoost model performance")
+        if meta:
             b1, b2, b3, b4 = st.columns(4)
             with b1:
-                st.metric("Selected model", str(bench.get("best_model", "—")), border=True)
+                st.metric("Model", str(meta.get("model", "XGBRegressor")), border=True)
             with b2:
-                st.metric("MAPE", f"{float(best_m.get('mape', 0)):.2f}%", border=True)
+                st.metric("MAPE", f"{float(meta.get('mape', 0)):.2f}%", border=True)
             with b3:
-                st.metric("MAE", f"₹{float(best_m.get('mae', 0)):,.0f}", border=True)
+                st.metric("MAE", f"₹{float(meta.get('mae', 0)):,.0f}", border=True)
             with b4:
-                st.metric("R² score", f"{float(best_m.get('r2', 0)):.4f}", border=True)
-
-            comp_rows = bench.get("comparison") or []
-            if comp_rows:
-                bench_df = pd.DataFrame(comp_rows)
-                c_chart, c_tbl = st.columns([1.1, 1.3], vertical_alignment="top")
-                with c_chart:
-                    metric_choice = st.segmented_control(
-                        "Chart metric",
-                        options=["mape", "mae", "rmse", "r2"],
-                        default="mape",
-                        format_func=lambda m: {"mape": "MAPE %", "mae": "MAE (₹)", "rmse": "RMSE (₹)", "r2": "R²"}[m],
-                        key="ml_bench_metric",
-                    )
-                    m_chart = chart_ml_benchmark(bench_df, metric_col=metric_choice or "mape")
-                    if m_chart is not None:
-                        st.altair_chart(m_chart)
-
-                with c_tbl:
-                    st.dataframe(
-                        bench_df,
-                        hide_index=True,
-                        column_config={
-                            "model": st.column_config.TextColumn("Model"),
-                            "mae": st.column_config.NumberColumn("MAE", format="₹%,.0f"),
-                            "rmse": st.column_config.NumberColumn("RMSE", format="₹%,.0f"),
-                            "mape": st.column_config.NumberColumn("MAPE", format="%.2f%%"),
-                            "r2": st.column_config.NumberColumn("R²", format="%.4f"),
-                            "fit_time_s": st.column_config.NumberColumn("Fit time", format="%.3fs"),
-                            "is_best": st.column_config.CheckboxColumn("Best"),
-                        },
-                    )
+                st.metric("R² score", f"{float(meta.get('r2', 0)):.4f}", border=True)
 
             meta_parts = []
-            if bench.get("cv_strategy"):
-                meta_parts.append(f"CV: {bench['cv_strategy']}")
-            if bench.get("n_samples"):
-                meta_parts.append(f"Samples: {bench['n_samples']}")
-            if bench.get("n_unique_models"):
-                meta_parts.append(f"Unique models: {bench['n_unique_models']}")
+            if meta.get("rmse") is not None:
+                meta_parts.append(f"RMSE: ₹{float(meta['rmse']):,.0f}")
+            if meta.get("cv_strategy"):
+                meta_parts.append(f"CV: {meta['cv_strategy']}")
+            if meta.get("n_samples"):
+                meta_parts.append(f"Samples: {meta['n_samples']}")
+            if meta.get("n_unique_models"):
+                meta_parts.append(f"Unique models: {meta['n_unique_models']}")
+            if meta.get("trained_at"):
+                meta_parts.append(f"Trained: {meta['trained_at']}")
             if meta_parts:
                 st.caption(" · ".join(meta_parts))
-            if bench.get("notes"):
-                st.info(str(bench["notes"]), icon=":material/info:")
         else:
-            st.info("No benchmark summary found. Run `python forecasting.py --all` to benchmark candidate models.")
+            st.info("No model artifact found. Run `python forecasting.py --all` to train XGBoost.")
 
     # 3. Batch Catalog Deal Opportunities
     with st.container(border=True):

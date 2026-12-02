@@ -1,10 +1,9 @@
 """
-core/analytics.py — ML price prediction, model benchmarking, deal evaluation,
+core/analytics.py — XGBoost ML price prediction, deal evaluation,
 real review sentiment aggregation, discount feed, and product search.
 """
 import datetime
 import functools
-import json
 import math
 import os
 import pickle
@@ -17,7 +16,6 @@ import pandas as pd
 from core.brands import normalize_category
 from forecasting import (
     CATEGORICAL_FEATURES,
-    COMPARISON_ARTIFACT_PATH,
     MODEL_ARTIFACT_PATH,
     NUMERIC_FEATURES,
     extract_product_features,
@@ -37,27 +35,21 @@ def _safe_float(val: Any, default: Optional[float] = 0.0) -> Optional[float]:
 
 
 @functools.lru_cache(maxsize=2)
-def _load_model_cached(model_path: str, mtime: float):
+def _load_artifact_cached(model_path: str, mtime: float) -> Dict[str, Any]:
     with open(model_path, "rb") as f:
         return pickle.load(f)
 
 
-@functools.lru_cache(maxsize=2)
-def _load_comparison_cached(comp_path: str, mtime: float) -> Dict[str, Any]:
-    with open(comp_path, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-
-def _ensure_artifacts() -> None:
-    if not os.path.exists(MODEL_ARTIFACT_PATH) or not os.path.exists(COMPARISON_ARTIFACT_PATH):
+def _get_artifact() -> Dict[str, Any]:
+    if not os.path.exists(MODEL_ARTIFACT_PATH):
         train_and_evaluate()
+    mtime = os.path.getmtime(MODEL_ARTIFACT_PATH)
+    return _load_artifact_cached(MODEL_ARTIFACT_PATH, mtime)
 
 
-def get_model_benchmark() -> Dict[str, Any]:
-    """Load CV benchmark comparison across XGBoost and scikit-learn candidates."""
-    _ensure_artifacts()
-    mtime = os.path.getmtime(COMPARISON_ARTIFACT_PATH)
-    return _load_comparison_cached(COMPARISON_ARTIFACT_PATH, mtime)
+def get_model_metrics() -> Dict[str, Any]:
+    """Return cross-validation metrics and metadata for the trained XGBoost model."""
+    return _get_artifact()["metadata"]
 
 
 def _classify_deal(current_price: Optional[float], predicted_price: float) -> Tuple[Optional[float], Optional[float], str, str, str]:
@@ -103,9 +95,9 @@ def predict_product_price(
     rating: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Predict fair market price (INR) and deal verdict for any product or custom spec input."""
-    _ensure_artifacts()
-    model = _load_model_cached(MODEL_ARTIFACT_PATH, os.path.getmtime(MODEL_ARTIFACT_PATH))
-    bench = get_model_benchmark()
+    artifact = _get_artifact()
+    model = artifact["pipeline"]
+    meta = artifact["metadata"]
 
     feats = extract_single_product_features(
         product_name=product_name,
@@ -128,7 +120,7 @@ def predict_product_price(
         "deal_verdict": verdict,
         "deal_explanation": explanation,
         "badge_color": badge_color,
-        "model_name": bench.get("best_model", "XGBRegressor"),
+        "model_name": meta.get("model", "XGBRegressor"),
         "extracted_specs": summarize_extracted_specs(product_name, category),
     }
 
@@ -138,8 +130,7 @@ def predict_catalog_prices(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame()
 
-    _ensure_artifacts()
-    model = _load_model_cached(MODEL_ARTIFACT_PATH, os.path.getmtime(MODEL_ARTIFACT_PATH))
+    model = _get_artifact()["pipeline"]
 
     work = df.copy()
     feat_df = extract_product_features(work)

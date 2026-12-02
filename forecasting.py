@@ -1,11 +1,9 @@
 """
-forecasting.py — Real ML fair-price modeling and model benchmarking pipeline.
+forecasting.py — Leak-free XGBoost fair-price model training and inference.
 
-Trains and benchmarks gradient-boosted and linear/ensemble regression models
-(XGBoost vs scikit-learn candidates) on real scraped product listings across
-mobiles, laptops, and home_appliances. Strictly leak-free: uses only intrinsic
-product attributes, category, platform, rating, and parsed hardware/appliance
-specifications (never mrp or discount).
+Trains a single XGBRegressor pipeline on real scraped product listings across
+mobiles, laptops, and home_appliances using intrinsic product metadata, rating,
+and parsed hardware/appliance specifications (never mrp or discount).
 
 Usage:
     python forecasting.py
@@ -15,26 +13,17 @@ Usage:
 
 import argparse
 import datetime
-import json
 import logging
 import os
 import pickle
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
-from sklearn.base import clone
 from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
-from sklearn.ensemble import (
-    ExtraTreesRegressor,
-    GradientBoostingRegressor,
-    HistGradientBoostingRegressor,
-    RandomForestRegressor,
-)
 from sklearn.impute import SimpleImputer
-from sklearn.linear_model import Ridge
 from sklearn.metrics import (
     mean_absolute_error,
     mean_absolute_percentage_error,
@@ -43,7 +32,7 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import GroupKFold
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.preprocessing import OneHotEncoder
 from xgboost import XGBRegressor
 
 from core.appliances import get_appliance_type
@@ -53,9 +42,7 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
 DATA_DIR = "data"
 MODELS_DIR = "models"
-MODEL_ARTIFACT_PATH = os.path.join(MODELS_DIR, "best_price_model.pkl")
-XGB_ARTIFACT_PATH = os.path.join(MODELS_DIR, "xgboost_price_model.json")
-COMPARISON_ARTIFACT_PATH = os.path.join(MODELS_DIR, "model_comparison.json")
+MODEL_ARTIFACT_PATH = os.path.join(MODELS_DIR, "xgb_price_model.pkl")
 
 SUPPORTED_CATEGORIES = ("mobiles", "laptops", "home_appliances")
 
@@ -378,99 +365,37 @@ def summarize_extracted_specs(product_name: str, category: str) -> Dict[str, Any
     return summary
 
 
-def _build_preprocessor() -> ColumnTransformer:
-    return ColumnTransformer(
+def _build_pipeline() -> Pipeline:
+    """Build leak-free preprocessing + log-target XGBoost regression pipeline."""
+    preprocessor = ColumnTransformer(
         transformers=[
-            (
-                "num",
-                Pipeline([
-                    ("imputer", SimpleImputer(strategy="median")),
-                    ("scaler", StandardScaler()),
-                ]),
-                NUMERIC_FEATURES,
-            ),
-            (
-                "cat",
-                OneHotEncoder(handle_unknown="ignore", sparse_output=False),
-                CATEGORICAL_FEATURES,
-            ),
+            ("num", SimpleImputer(strategy="median"), NUMERIC_FEATURES),
+            ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), CATEGORICAL_FEATURES),
         ]
     )
-
-
-def _get_candidate_models() -> Tuple[Dict[str, Any], List[str]]:
-    """Build candidate estimators and track optional uninstalled libraries."""
-    candidates: Dict[str, Any] = {
-        "XGBRegressor": XGBRegressor(
-            n_estimators=260,
-            max_depth=4,
-            learning_rate=0.05,
-            subsample=0.85,
-            colsample_bytree=0.85,
-            reg_alpha=0.1,
-            reg_lambda=1.2,
-            min_child_weight=1,
-            random_state=42,
-            verbosity=0,
-        ),
-        "RandomForestRegressor": RandomForestRegressor(
-            n_estimators=300,
-            max_depth=16,
-            min_samples_leaf=1,
-            random_state=42,
-            n_jobs=-1,
-        ),
-        "ExtraTreesRegressor": ExtraTreesRegressor(
-            n_estimators=300,
-            max_depth=16,
-            min_samples_leaf=1,
-            random_state=42,
-            n_jobs=-1,
-        ),
-        "HistGradientBoostingRegressor": HistGradientBoostingRegressor(
-            max_iter=220,
-            max_depth=5,
-            learning_rate=0.05,
-            min_samples_leaf=2,
-            l2_regularization=0.3,
-            random_state=42,
-        ),
-        "GradientBoostingRegressor": GradientBoostingRegressor(
-            n_estimators=240,
-            max_depth=3,
-            learning_rate=0.05,
-            subsample=0.85,
-            min_samples_leaf=2,
-            random_state=42,
-        ),
-        "Ridge": Ridge(alpha=5.0),
-    }
-
-    unavailable: List[str] = []
-    try:
-        from lightgbm import LGBMRegressor
-        candidates["LGBMRegressor"] = LGBMRegressor(
-            n_estimators=220, max_depth=4, learning_rate=0.05, random_state=42, verbose=-1
-        )
-    except ImportError:
-        unavailable.append("lightgbm")
-
-    try:
-        from catboost import CatBoostRegressor
-        candidates["CatBoostRegressor"] = CatBoostRegressor(
-            iterations=250, depth=4, learning_rate=0.05, random_seed=42, verbose=0
-        )
-    except ImportError:
-        unavailable.append("catboost")
-
-    return candidates, unavailable
+    xgb = XGBRegressor(
+        n_estimators=260,
+        max_depth=4,
+        learning_rate=0.05,
+        subsample=0.85,
+        colsample_bytree=0.85,
+        reg_alpha=0.1,
+        reg_lambda=1.2,
+        min_child_weight=1,
+        random_state=42,
+        verbosity=0,
+    )
+    return Pipeline([
+        ("prep", preprocessor),
+        ("reg", TransformedTargetRegressor(regressor=xgb, func=np.log1p, inverse_func=np.expm1)),
+    ])
 
 
 def train_and_evaluate(
     data_dir: str = DATA_DIR,
     models_dir: str = MODELS_DIR,
 ) -> Dict[str, Any]:
-    """Train, cross-validate, benchmark, and persist the best price prediction model."""
+    """Cross-validate and fit the XGBoost price prediction model, persisting one artifact."""
     df = load_training_data(data_dir=data_dir)
     X = extract_product_features(df)
     y = df["price"].values.astype(float)
@@ -481,112 +406,46 @@ def train_and_evaluate(
     n_splits = min(5, max(2, n_unique_models))
     cv_label = f"{n_splits}-Fold GroupKFold (by canonical model)"
 
-    candidates, unavailable = _get_candidate_models()
     gkf = GroupKFold(n_splits=n_splits)
+    oof_preds = np.zeros(len(df), dtype=float)
+    t0 = time.perf_counter()
+    for tr_idx, va_idx in gkf.split(X, y, groups):
+        fold_pipe = _build_pipeline()
+        fold_pipe.fit(X.iloc[tr_idx], y[tr_idx])
+        oof_preds[va_idx] = np.clip(fold_pipe.predict(X.iloc[va_idx]), 500.0, None)
+    elapsed = round(time.perf_counter() - t0, 3)
 
-    comparison: List[Dict[str, Any]] = []
-    for name, base_est in candidates.items():
-        oof_preds = np.zeros(len(df), dtype=float)
-        t0 = time.perf_counter()
-        for tr_idx, va_idx in gkf.split(X, y, groups):
-            pipe = Pipeline([
-                ("prep", _build_preprocessor()),
-                (
-                    "reg",
-                    TransformedTargetRegressor(
-                        regressor=clone(base_est),
-                        func=np.log1p,
-                        inverse_func=np.expm1,
-                    ),
-                ),
-            ])
-            pipe.fit(X.iloc[tr_idx], y[tr_idx])
-            oof_preds[va_idx] = np.clip(pipe.predict(X.iloc[va_idx]), 500.0, None)
-        elapsed = round(time.perf_counter() - t0, 3)
-
-        comparison.append({
-            "model": name,
-            "mae": round(float(mean_absolute_error(y, oof_preds)), 2),
-            "rmse": round(float(root_mean_squared_error(y, oof_preds)), 2),
-            "mape": round(float(mean_absolute_percentage_error(y, oof_preds) * 100.0), 2),
-            "r2": round(float(r2_score(y, oof_preds)), 4),
-            "fit_time_s": elapsed,
-            "is_best": False,
-        })
-
-    comparison.sort(key=lambda row: (row["mape"], row["mae"], -row["r2"]))
-    best_row = comparison[0]
-    best_row["is_best"] = True
-    best_name = best_row["model"]
-
-    best_pipeline = Pipeline([
-        ("prep", _build_preprocessor()),
-        (
-            "reg",
-            TransformedTargetRegressor(
-                regressor=clone(candidates[best_name]),
-                func=np.log1p,
-                inverse_func=np.expm1,
-            ),
-        ),
-    ])
-    best_pipeline.fit(X, y)
-
-    os.makedirs(models_dir, exist_ok=True)
-    model_path = os.path.join(models_dir, "best_price_model.pkl")
-    with open(model_path, "wb") as f:
-        pickle.dump(best_pipeline, f)
-
-    saved_files = [model_path.replace("\\", "/")]
-    if best_name == "XGBRegressor":
-        xgb_path = os.path.join(models_dir, "xgboost_price_model.json")
-        best_pipeline.named_steps["reg"].regressor_.get_booster().save_model(xgb_path)
-        saved_files.append(xgb_path.replace("\\", "/"))
-
-    best_r2_row = max(comparison, key=lambda r: r["r2"])
-    notes = (
-        f"{best_name} achieved the lowest cross-validated MAPE ({best_row['mape']}%) "
-        f"and MAE (₹{best_row['mae']:,.0f}) under leak-free {cv_label}."
-    )
-    if best_r2_row["model"] != best_name:
-        notes += (
-            f" Note: {best_r2_row['model']} achieved the highest R² ({best_r2_row['r2']}) "
-            f"and lowest RMSE (₹{best_r2_row['rmse']:,.0f})."
-        )
-    else:
-        notes += f" It also ranked #1 in R² ({best_row['r2']}) and RMSE (₹{best_row['rmse']:,.0f})."
-
-    comp_path = os.path.join(models_dir, "model_comparison.json")
-    saved_files.append(comp_path.replace("\\", "/"))
+    final_pipeline = _build_pipeline()
+    final_pipeline.fit(X, y)
 
     metadata: Dict[str, Any] = {
-        "best_model": best_name,
-        "best_metrics": best_row,
-        "comparison": comparison,
+        "model": "XGBRegressor",
+        "mae": round(float(mean_absolute_error(y, oof_preds)), 2),
+        "rmse": round(float(root_mean_squared_error(y, oof_preds)), 2),
+        "mape": round(float(mean_absolute_percentage_error(y, oof_preds) * 100.0), 2),
+        "r2": round(float(r2_score(y, oof_preds)), 4),
+        "fit_time_s": elapsed,
         "n_samples": int(len(df)),
         "n_unique_models": n_unique_models,
         "cv_strategy": cv_label,
         "target": "price (log1p transformed)",
         "features_used": CATEGORICAL_FEATURES + NUMERIC_FEATURES,
-        "categorical_features": CATEGORICAL_FEATURES,
-        "numeric_features": NUMERIC_FEATURES,
         "categories": sorted(df["category"].unique().tolist()),
-        "optional_models_unavailable": unavailable,
-        "saved_files": saved_files,
-        "notes": notes,
         "trained_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
     }
 
-    with open(comp_path, "w", encoding="utf-8") as f:
-        json.dump(metadata, f, indent=2)
+    os.makedirs(models_dir, exist_ok=True)
+    model_path = os.path.join(models_dir, "xgb_price_model.pkl")
+    with open(model_path, "wb") as f:
+        pickle.dump({"pipeline": final_pipeline, "metadata": metadata}, f)
 
-    logging.info(f"Trained & saved best model ({best_name}) -> {model_path}")
+    logging.info("Trained & saved XGBRegressor -> %s", model_path)
     return metadata
 
 
-def load_trained_model(models_dir: str = MODELS_DIR):
-    """Load persisted model pipeline, training first if missing."""
-    model_path = os.path.join(models_dir, "best_price_model.pkl")
+def load_trained_artifact(models_dir: str = MODELS_DIR) -> Dict[str, Any]:
+    """Load persisted XGBoost pipeline + metadata, training first if missing."""
+    model_path = os.path.join(models_dir, "xgb_price_model.pkl")
     if not os.path.exists(model_path):
         train_and_evaluate(models_dir=models_dir)
     with open(model_path, "rb") as f:
@@ -600,8 +459,8 @@ def predict_fair_price(
     rating: Optional[float] = None,
     models_dir: str = MODELS_DIR,
 ) -> float:
-    """Predict fair market price (INR) for a single product using the trained ML model."""
-    model = load_trained_model(models_dir=models_dir)
+    """Predict fair market price (INR) for a single product using XGBRegressor."""
+    model = load_trained_artifact(models_dir=models_dir)["pipeline"]
     feat_df = pd.DataFrame(
         [extract_single_product_features(product_name, category, source=source, rating=rating)],
         columns=CATEGORICAL_FEATURES + NUMERIC_FEATURES,
@@ -613,26 +472,21 @@ def predict_fair_price(
 def main(category: Optional[str] = None, all_categories: bool = False) -> Dict[str, Any]:
     """Entry point for CLI and pipeline.py integration."""
     if category:
-        logging.info(f"Training unified multi-category ML pricing model (triggered for '{category}')...")
+        logging.info("Training XGBRegressor pricing model (triggered for '%s')...", category)
     else:
-        logging.info("Training unified multi-category ML pricing model...")
+        logging.info("Training XGBRegressor pricing model...")
 
-    summary = train_and_evaluate()
+    meta = train_and_evaluate()
     logging.info(
-        "Model Benchmark (%s, n=%d, unique_models=%d):",
-        summary["cv_strategy"], summary["n_samples"], summary["n_unique_models"],
+        "%s (%s, n=%d, unique_models=%d): MAE=₹%.1f  RMSE=₹%.1f  MAPE=%.2f%%  R2=%.4f",
+        meta["model"], meta["cv_strategy"], meta["n_samples"], meta["n_unique_models"],
+        meta["mae"], meta["rmse"], meta["mape"], meta["r2"],
     )
-    for row in summary["comparison"]:
-        marker = " [BEST]" if row["is_best"] else ""
-        logging.info(
-            "  %-30s MAE=₹%9.1f  RMSE=₹%9.1f  MAPE=%5.2f%%  R2=%.4f%s",
-            row["model"], row["mae"], row["rmse"], row["mape"], row["r2"], marker,
-        )
-    return summary
+    return meta
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train and benchmark ML price prediction models")
+    parser = argparse.ArgumentParser(description="Train XGBoost fair-price prediction model")
     parser.add_argument(
         "--category", "-c",
         type=str,

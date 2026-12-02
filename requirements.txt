@@ -2,7 +2,7 @@
 streamlit
 pandas
 numpy
-plotly
+altair
 python-dotenv
 
 # Machine Learning

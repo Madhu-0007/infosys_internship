@@ -255,36 +255,3 @@ def chart_sentiment_breakdown(positive: int, neutral: int, negative: int) -> alt
         )
         .properties(height=150)
     )
-
-
-def chart_ml_benchmark(benchmark_df: pd.DataFrame, metric_col: str = "mape") -> Optional[alt.Chart]:
-    """Compares candidate ML models on MAE/RMSE/MAPE/R2, highlighting the winning model."""
-    if benchmark_df.empty or "model" not in benchmark_df.columns or metric_col not in benchmark_df.columns:
-        return None
-
-    df = benchmark_df.copy()
-    ascending = metric_col.lower() != "r2"
-    sort_dir = "x" if ascending else "-x"
-    df["Status"] = df.get("is_best", False).apply(lambda v: "Selected model" if bool(v) else "Candidate")
-
-    return (
-        alt.Chart(df)
-        .mark_bar(cornerRadiusEnd=4)
-        .encode(
-            y=alt.Y("model:N", sort=sort_dir, title=None),
-            x=alt.X(f"{metric_col}:Q", title=metric_col.upper()),
-            color=alt.Color(
-                "Status:N",
-                scale=alt.Scale(domain=["Selected model", "Candidate"], range=["#22C55E", "#38BDF8"]),
-                legend=alt.Legend(orient="top"),
-            ),
-            tooltip=[
-                alt.Tooltip("model:N", title="Model"),
-                alt.Tooltip("mae:Q", title="MAE (₹)", format=",.1f"),
-                alt.Tooltip("rmse:Q", title="RMSE (₹)", format=",.1f"),
-                alt.Tooltip("mape:Q", title="MAPE (%)", format=".2f"),
-                alt.Tooltip("r2:Q", title="R²", format=".4f"),
-            ],
-        )
-        .properties(height=max(220, len(df) * 38))
-    )

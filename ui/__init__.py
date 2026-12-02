@@ -8,7 +8,6 @@ from ui.charts import (
     chart_winner_by_category,
     chart_price_history,
     chart_sentiment_breakdown,
-    chart_ml_benchmark,
 )
 from ui.components import (
     init_app_state,
@@ -27,7 +26,6 @@ __all__ = [
     "chart_winner_by_category",
     "chart_price_history",
     "chart_sentiment_breakdown",
-    "chart_ml_benchmark",
     "init_app_state",
     "render_filter_bar",
     "render_kpi_strip",

@@ -46,6 +46,9 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from xgboost import XGBRegressor
 
+from core.appliances import get_appliance_type
+from core.brands import extract_brand, normalize_category
+
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
 DATA_DIR = "data"
@@ -56,85 +59,36 @@ COMPARISON_ARTIFACT_PATH = os.path.join(MODELS_DIR, "model_comparison.json")
 
 SUPPORTED_CATEGORIES = ("mobiles", "laptops", "home_appliances")
 
-_BRAND_CASING = {
-    "lg": "LG", "hp": "HP", "asus": "ASUS", "msi": "MSI", "ifb": "IFB",
-    "iqoo": "iQOO", "apple": "Apple", "iphone": "Apple", "ipad": "Apple",
-    "macbook": "Apple", "samsung": "Samsung", "galaxy": "Samsung",
-    "dell": "Dell", "lenovo": "Lenovo", "acer": "Acer", "whirlpool": "Whirlpool",
-    "haier": "Haier", "bosch": "Bosch", "godrej": "Godrej", "voltas": "Voltas",
-    "daikin": "Daikin", "motorola": "Motorola", "moto": "Motorola",
-    "realme": "Realme", "xiaomi": "Xiaomi", "redmi": "Redmi",
-    "oneplus": "OnePlus", "vivo": "Vivo", "oppo": "OPPO", "poco": "POCO",
-    "philips": "Philips", "primebook": "Primebook", "infinix": "Infinix",
-    "honor": "Honor", "cmf": "CMF by Nothing", "nothing": "Nothing",
-    "sony": "Sony", "google": "Google", "pixel": "Google",
-}
-
-_KNOWN_BRANDS = (
-    "apple", "samsung", "lenovo", "asus", "hp", "dell", "acer", "msi",
-    "motorola", "moto", "realme", "xiaomi", "redmi", "oneplus", "vivo", "oppo", "poco",
-    "whirlpool", "lg", "ifb", "haier", "bosch", "godrej", "philips",
-    "primebook", "infinix", "honor", "iqoo", "nothing", "cmf", "google", "pixel",
-    "voltas", "daikin", "hitachi", "panasonic", "carrier", "sony", "neopticon", "warnercann",
-)
-
-_APPLIANCE_KEYWORDS = (
-    ("ac", ("split ac", " ac ", "air conditioner", "inverter ac", "ton ac", "1.5 ton", "1 ton", "2 ton", "window ac")),
-    ("fridge", ("refrigerator", "fridge", "double door", "triple door", "single door", "frost free", "direct cool")),
-    ("washer", ("washing machine", "front load", "top load", "washer", "dryer", "fully automatic", "semi automatic")),
-    ("microwave", ("microwave", "convection", "solo oven", "grill oven", "oven", "tandoor")),
-    ("tv", ("television", " tv ", "smart tv", "oled", "qled", "led tv", "4k tv", "8k tv")),
-    ("purifier", ("water purifier", "ro purifier", "uv purifier", "purifier")),
-)
-
-
-def _normalize_category(cat: Any) -> str:
-    norm = re.sub(r"\s+", " ", str(cat or "").lower().strip()).replace(" ", "_").replace("-", "_")
-    if norm in ("home_appliances", "homeappliances", "appliances", "appliance", "home_appliance", "home"):
-        return "home_appliances"
-    if norm in ("mobiles", "mobile", "smartphones", "smartphone", "phones", "phone"):
-        return "mobiles"
-    if norm in ("laptops", "laptop", "notebooks", "notebook", "computers", "pc"):
-        return "laptops"
-    if norm in ("all", "all_categories", "all_category", "allcategories", "*"):
-        return "all"
-    return norm or "mobiles"
-
-
-def _detect_appliance_type(product_name: str) -> str:
-    padded = f" {str(product_name or '').lower()} "
-    for slug, keywords in _APPLIANCE_KEYWORDS:
-        if any(kw in padded for kw in keywords):
-            return slug
-    return "other"
-
-
 CATEGORICAL_FEATURES = ["category", "source", "brand", "storage_type", "appliance_type"]
 NUMERIC_FEATURES = [
     "rating", "ram_gb", "storage_gb", "cpu_tier", "is_perf_cpu", "is_core_ultra",
     "gpu_vram_gb", "rtx_num", "has_dedicated_gpu", "is_chromebook", "is_gaming",
     "is_flagship_laptop", "is_business_laptop", "is_oled", "is_touch_flip", "is_copilot",
-    "is_iphone", "is_pro_max", "is_pro_mobile", "is_5g", "is_edge_fe", "is_budget_mobile",
-    "cap_kg", "cap_lit", "cap_ton", "energy_stars", "is_inverter", "is_front_load",
-    "is_top_load", "is_double_triple",
+    "is_iphone", "is_pro_max", "is_pro_mobile", "is_5g", "is_ultra_mobile",
+    "is_lite_mobile", "is_budget_mobile",
+    "cap_kg", "cap_lit", "cap_ton", "energy_stars", "screen_inch", "power_watts",
+    "is_inverter", "is_front_load", "is_top_load", "is_semi_auto", "is_fully_auto",
+    "is_washer_only", "is_double_triple", "is_4k_smart", "is_solo_microwave", "is_convection",
 ]
 
 
-def detect_brand(product_name: str) -> str:
-    """Extract canonical brand name cleanly from a product title."""
-    t = str(product_name or "").lower()
-    if "cmf" in t:
-        return "CMF by Nothing"
-    if "iphone" in t or "macbook" in t or "ipad" in t:
-        return "Apple"
-    if "galaxy" in t:
-        return "Samsung"
-    for b in _KNOWN_BRANDS:
-        if re.search(rf"\b{re.escape(b)}\b", t):
-            return _BRAND_CASING.get(b, b.title())
-    words = t.split()
-    first = words[0] if words else ""
-    return _BRAND_CASING.get(first, first.title() if first else "Unknown Brand")
+def _classify_appliance_for_ml(title: str) -> str:
+    """Classify appliance type and rescue truncated Flipkart titles via domain keywords."""
+    app_type = get_appliance_type(title)
+    if app_type != "Other Appliances":
+        return app_type
+    t = str(title or "").lower()
+    if any(k in t for k in ("ecobubble", "pulsator", "aero dry", "ai wash", "washer only", "washing")):
+        return "Washing Machines"
+    if any(k in t for k in ("magnetron", "auto cook", "rotisserie", "air fry")):
+        return "Microwaves & Ovens"
+    if any(k in t for k in ("split inverter", "ton ", "cooling")):
+        return "Air Conditioners"
+    if any(k in t for k in ("frost free", "side by side", "convertible")):
+        return "Refrigerators"
+    if any(k in t for k in ("cadr", "hepa", "airshield")):
+        return "Air Purifiers"
+    return app_type
 
 
 def canonical_model_group(title: str, category: str) -> str:
@@ -156,7 +110,7 @@ def load_training_data(data_dir: str = DATA_DIR) -> pd.DataFrame:
             if "category" not in sub.columns or sub["category"].isna().all():
                 sub["category"] = cat
             else:
-                sub["category"] = sub["category"].fillna(cat).apply(_normalize_category)
+                sub["category"] = sub["category"].fillna(cat).apply(normalize_category)
             frames.append(sub)
 
     if not frames:
@@ -185,7 +139,7 @@ def load_training_data(data_dir: str = DATA_DIR) -> pd.DataFrame:
     if "source" not in df.columns:
         df["source"] = "flipkart"
     df["source"] = df["source"].fillna("flipkart").astype(str).str.strip().str.lower()
-    df["category"] = df["category"].fillna("mobiles").astype(str).apply(_normalize_category)
+    df["category"] = df["category"].fillna("mobiles").astype(str).apply(normalize_category)
 
     dedup_cols = [c for c in ("source", "product_name") if c in df.columns]
     if dedup_cols:
@@ -203,16 +157,17 @@ def extract_single_product_features(
     """Extract leak-free structured features from product metadata and title."""
     title = str(product_name or "")
     t = title.lower()
-    cat = _normalize_category(category)
+    cat = normalize_category(category) or "mobiles"
     src = str(source or "flipkart").strip().lower()
-    brand = detect_brand(title)
+    brand = extract_brand(title)
+    t_nocolor = re.sub(r"\([^)]*\)", " ", t) if cat == "mobiles" else t
 
     try:
         rating_val = float(rating) if rating is not None and pd.notna(rating) and float(rating) > 0 else np.nan
     except (TypeError, ValueError):
         rating_val = np.nan
 
-    ram_m = re.search(r"\b(2|3|4|6|8|12|16|24|32|48|64)\s*(?:gb|g)\b", t)
+    ram_m = re.search(r"\b(2|3|4|6|8|12|16|24|32|36|48|64)\s*(?:gb|g)\b", t)
     ram_gb = float(ram_m.group(1)) if ram_m else np.nan
 
     tb_m = re.search(r"\b(1|2|4)\s*(?:tb|t)\b", t)
@@ -231,21 +186,29 @@ def extract_single_product_features(
         "ssd" if "ssd" in t else "emmc" if "emmc" in t else "ufs" if "ufs" in t else "none"
     )
 
-    if re.search(r"\b(ultra\s*(?:x?9|9)|core\s*i9|ryzen\s*(?:ai\s*)?9|m4\s*max|m3\s*max)\b", t) or (cat == "laptops" and re.search(r"\bi9\b", t)):
+    if re.search(r"\b(ultra\s*(?:x?9|9)|core\s*i9|ryzen\s*(?:ai\s*)?9|m[3-6]\s*max|m6)\b", t) or (
+        cat == "laptops" and re.search(r"\bi9\b", t)
+    ):
         cpu_tier = 7.0
-    elif re.search(r"\b(ultra\s*(?:x?7|7))\b", t):
+    elif re.search(r"\b(ultra\s*(?:x?7|7)|m[3-6]\s*pro)\b", t):
         cpu_tier = 6.0
-    elif re.search(r"\b(core\s*i7|core\s*7|ryzen\s*(?:ai\s*)?7|m3|m4)\b", t) or (cat == "laptops" and re.search(r"\bi7\b", t)):
+    elif re.search(r"\b(core\s*i7|core\s*7|ryzen\s*(?:ai\s*)?7|m3|m4|m5)\b", t) or (
+        cat == "laptops" and re.search(r"\bi7\b", t)
+    ):
         cpu_tier = 5.0
     elif re.search(r"\b(ultra\s*(?:x?5|5)|m1|m2)\b", t):
         cpu_tier = 4.5
-    elif re.search(r"\b(core\s*i5|core\s*5|ryzen\s*5|snapdragon\s*x|a18\s*pro)\b", t) or (cat == "laptops" and re.search(r"\bi5\b", t)):
+    elif re.search(r"\b(core\s*i5|core\s*5|ryzen\s*5|snapdragon\s*x|a18\s*pro)\b", t) or (
+        cat == "laptops" and re.search(r"\bi5\b", t)
+    ):
         cpu_tier = 4.0
-    elif re.search(r"\b(core\s*i3|core\s*3|ryzen\s*3)\b", t) or (cat == "laptops" and re.search(r"\bi3\b", t)):
+    elif re.search(r"\b(core\s*i3|core\s*3|ryzen\s*3)\b", t) or (
+        cat == "laptops" and re.search(r"\bi3\b", t)
+    ):
         cpu_tier = 3.0
     elif re.search(r"\b(pentium|athlon|helio|snapdragon)\b", t):
         cpu_tier = 2.0
-    elif re.search(r"\b(celeron|kompanio|mt8183|n4020|n4500|n50|n100|processor\s*n\d+)\b", t):
+    elif re.search(r"\b(celeron|kompanio|mt81\d+|n4020|n4500|n50|n100|processor\s*n\d+)\b", t):
         cpu_tier = 1.0
     else:
         cpu_tier = 0.0
@@ -271,35 +234,41 @@ def extract_single_product_features(
     has_dedicated_gpu = int(gpu_vram_gb > 0 or rtx_num > 0 or "geforce" in t)
 
     is_chromebook = int(
-        "chromebook" in t or "chrome os" in t or "prime os" in t or "primebook" in t
+        "chromebook" in t or "chrome os" in t or "prime os" in t or "primebook" in t or "jiobook" in t
     )
     is_gaming = int(
-        any(k in t for k in ["gaming", "victus", "nitro", "rog", "zephyrus", "tuf", "omen", "predator", "legion"])
+        any(k in t for k in ("gaming", "victus", "nitro", "rog", "zephyrus", "tuf", "omen", "predator", "legion", "loq"))
     )
     is_flagship_laptop = int(
         cat == "laptops"
-        and any(k in t for k in ["zephyrus", "expertbook ultra", "macbook air", "macbook pro", "omen", "thinkpad", "zenbook"])
+        and any(k in t for k in ("zephyrus", "expertbook ultra", "macbook air", "macbook pro", "omen", "thinkpad", "zenbook", "proled"))
     )
     is_business_laptop = int(
         cat == "laptops"
-        and any(k in t for k in ["expertbook", "thinkpad", "probook", "latitude", "255 g10", "250 g10"])
+        and any(k in t for k in ("expertbook", "thinkpad", "probook", "latitude", "255 g10", "250 g10"))
     )
-    is_oled = int("oled" in t or "amoled" in t)
+    is_oled = int("oled" in t or "amoled" in t or "proled" in t or "mini led" in t or "qled" in t)
     is_touch_flip = int("touchscreen" in t or "flip" in t)
     is_copilot = int("copilot" in t or "ai pc" in t)
 
-    is_iphone = int("iphone" in t)
-    is_pro_max = int("pro max" in t)
-    is_pro_mobile = int(cat == "mobiles" and bool(re.search(r"\bpro\b", t)) and not is_pro_max)
+    is_iphone = int("iphone" in t_nocolor)
+    is_pro_max = int("pro max" in t_nocolor or "iphone duo" in t_nocolor)
+    is_pro_mobile = int(cat == "mobiles" and bool(re.search(r"\bpro\b", t_nocolor)) and not is_pro_max)
     is_5g = int("5g" in t)
-    is_edge_fe = int(cat == "mobiles" and any(k in t for k in ["edge", "fe", "ultra", "reno"]))
+    is_ultra_mobile = int(cat == "mobiles" and bool(re.search(r"\b(ultra|fold|flip|edge|fe)\b", t_nocolor)))
+    is_lite_mobile = int(
+        cat == "mobiles"
+        and bool(re.search(r"\b(lite|ce\s*\d*|c\d{2}|a1\d|m1\d|f\d{2}|g\d{2}|p\dx|t\dx|k\d{2}x)\b", t_nocolor))
+    )
     is_budget_mobile = int(cat == "mobiles" and not is_5g and not is_iphone)
 
-    app_type = _detect_appliance_type(title) if cat == "home_appliances" else "none"
+    app_type = _classify_appliance_for_ml(title) if cat == "home_appliances" else "none"
     kg_m = re.search(r"\b(\d+(?:\.\d+)?)\s*kg\b", t)
-    lit_m = re.search(r"\b(\d+)\s*(?:l|litres?|liter)\b", t)
+    lit_m = re.search(r"\b(\d+)\s*(?:l|litres?|liters?)\b", t)
     ton_m = re.search(r"\b(\d+(?:\.\d+)?)\s*ton\b", t)
     star_m = re.search(r"\b([1-5])\s*star\b", t)
+    inch_m = re.search(r"\b(\d{2}(?:\.\d+)?)\s*(?:inch|\")\b", t)
+    watt_m = re.search(r"\b(\d{3,4})\s*(?:w|watt|watts)\b", t)
 
     return {
         "category": cat,
@@ -327,21 +296,30 @@ def extract_single_product_features(
         "is_pro_max": is_pro_max,
         "is_pro_mobile": is_pro_mobile,
         "is_5g": is_5g,
-        "is_edge_fe": is_edge_fe,
+        "is_ultra_mobile": is_ultra_mobile,
+        "is_lite_mobile": is_lite_mobile,
         "is_budget_mobile": is_budget_mobile,
         "cap_kg": float(kg_m.group(1)) if kg_m else np.nan,
         "cap_lit": float(lit_m.group(1)) if lit_m else np.nan,
         "cap_ton": float(ton_m.group(1)) if ton_m else np.nan,
         "energy_stars": float(star_m.group(1)) if star_m else np.nan,
+        "screen_inch": float(inch_m.group(1)) if inch_m else np.nan,
+        "power_watts": float(watt_m.group(1)) if watt_m else np.nan,
         "is_inverter": int("inverter" in t),
         "is_front_load": int("front load" in t),
         "is_top_load": int("top load" in t),
-        "is_double_triple": int("double door" in t or "triple door" in t),
+        "is_semi_auto": int("semi automatic" in t),
+        "is_fully_auto": int("fully automatic" in t),
+        "is_washer_only": int("washer only" in t),
+        "is_double_triple": int("double door" in t or "triple door" in t or "side by side" in t),
+        "is_4k_smart": int("4k" in t or "ultra hd" in t),
+        "is_solo_microwave": int("solo" in t),
+        "is_convection": int("convection" in t),
     }
 
 
 def extract_product_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Vectorized wrapper extracting feature matrix from product listings DataFrame."""
+    """Extract feature matrix from a product listings DataFrame."""
     records = [
         extract_single_product_features(
             product_name=row.get("product_name", ""),
@@ -358,6 +336,8 @@ def summarize_extracted_specs(product_name: str, category: str) -> Dict[str, Any
     """Return a clean human-readable summary of parsed specs for UI display."""
     feats = extract_single_product_features(product_name, category)
     summary: Dict[str, Any] = {"Brand": feats["brand"]}
+    if feats["appliance_type"] != "none":
+        summary["Appliance"] = feats["appliance_type"]
     if pd.notna(feats["ram_gb"]):
         summary["RAM"] = f"{int(feats['ram_gb'])} GB"
     if pd.notna(feats["storage_gb"]):
@@ -370,9 +350,9 @@ def summarize_extracted_specs(product_name: str, category: str) -> Dict[str, Any
             3.0: "Mainstream (i3 / Ryzen 3)",
             4.0: "Mid-Range (i5 / Ryzen 5)",
             4.5: "Upper-Mid (Core Ultra 5 / M1-M2)",
-            5.0: "Performance (i7 / Ryzen 7 / M3-M4)",
-            6.0: "Pro (Core Ultra 7)",
-            7.0: "Flagship (Core Ultra 9 / i9 / Ryzen 9)",
+            5.0: "Performance (i7 / Ryzen 7 / M3-M5)",
+            6.0: "Pro (Core Ultra 7 / M-Pro)",
+            7.0: "Flagship (Core Ultra 9 / i9 / M-Max)",
         }
         summary["CPU Tier"] = tier_labels.get(feats["cpu_tier"], str(feats["cpu_tier"]))
     if feats["rtx_num"] > 0:
@@ -381,6 +361,10 @@ def summarize_extracted_specs(product_name: str, category: str) -> Dict[str, Any
         summary["GPU VRAM"] = f"{int(feats['gpu_vram_gb'])} GB"
     if feats["is_5g"]:
         summary["Network"] = "5G"
+    if pd.notna(feats["screen_inch"]):
+        summary["Display"] = f"{feats['screen_inch']:g} inch"
+    if feats["is_4k_smart"]:
+        summary["Resolution"] = "4K Ultra HD"
     if pd.notna(feats["cap_kg"]):
         summary["Capacity"] = f"{feats['cap_kg']:g} kg"
     elif pd.notna(feats["cap_lit"]):
@@ -389,6 +373,8 @@ def summarize_extracted_specs(product_name: str, category: str) -> Dict[str, Any
         summary["Capacity"] = f"{feats['cap_ton']:g} Ton"
     if pd.notna(feats["energy_stars"]):
         summary["Energy"] = f"{int(feats['energy_stars'])} Star"
+    if pd.notna(feats["power_watts"]):
+        summary["Power"] = f"{int(feats['power_watts'])} W"
     return summary
 
 
@@ -528,13 +514,11 @@ def train_and_evaluate(
             "is_best": False,
         })
 
-    # Rank primarily by lowest CV MAPE% (aligns across ₹6k phones to ₹495k laptops), then MAE, then R²
     comparison.sort(key=lambda row: (row["mape"], row["mae"], -row["r2"]))
     best_row = comparison[0]
     best_row["is_best"] = True
     best_name = best_row["model"]
 
-    # Fit winning pipeline on full dataset
     best_pipeline = Pipeline([
         ("prep", _build_preprocessor()),
         (
@@ -553,7 +537,6 @@ def train_and_evaluate(
     with open(model_path, "wb") as f:
         pickle.dump(best_pipeline, f)
 
-    # Also export native XGBoost JSON if XGBRegressor is the winner (clean portable artifact)
     saved_files = [model_path.replace("\\", "/")]
     if best_name == "XGBRegressor":
         xgb_path = os.path.join(models_dir, "xgboost_price_model.json")
@@ -568,8 +551,13 @@ def train_and_evaluate(
     if best_r2_row["model"] != best_name:
         notes += (
             f" Note: {best_r2_row['model']} achieved the highest R² ({best_r2_row['r2']}) "
-            f"and lowest RMSE (₹{best_r2_row['rmse']:,.0f}) due to smooth log-linear extrapolation on ultra-high-end laptops."
+            f"and lowest RMSE (₹{best_r2_row['rmse']:,.0f})."
         )
+    else:
+        notes += f" It also ranked #1 in R² ({best_row['r2']}) and RMSE (₹{best_row['rmse']:,.0f})."
+
+    comp_path = os.path.join(models_dir, "model_comparison.json")
+    saved_files.append(comp_path.replace("\\", "/"))
 
     metadata: Dict[str, Any] = {
         "best_model": best_name,
@@ -589,10 +577,8 @@ def train_and_evaluate(
         "trained_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
     }
 
-    comp_path = os.path.join(models_dir, "model_comparison.json")
     with open(comp_path, "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)
-    saved_files.append(comp_path)
 
     logging.info(f"Trained & saved best model ({best_name}) -> {model_path}")
     return metadata
@@ -632,8 +618,10 @@ def main(category: Optional[str] = None, all_categories: bool = False) -> Dict[s
         logging.info("Training unified multi-category ML pricing model...")
 
     summary = train_and_evaluate()
-    logging.info("Model Benchmark (%s, n=%d, unique_models=%d):",
-                 summary["cv_strategy"], summary["n_samples"], summary["n_unique_models"])
+    logging.info(
+        "Model Benchmark (%s, n=%d, unique_models=%d):",
+        summary["cv_strategy"], summary["n_samples"], summary["n_unique_models"],
+    )
     for row in summary["comparison"]:
         marker = " [BEST]" if row["is_best"] else ""
         logging.info(

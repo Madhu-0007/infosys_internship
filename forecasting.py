@@ -550,11 +550,11 @@ def main(category: Optional[str] = None, all_categories: bool = False) -> Dict[s
     meta = train_and_evaluate()
     logging.info(
         "%s (%s, n=%d, unique_models=%d): MedAPE=%.2f%% (%.1f%% better vs baseline %.2f%%) | "
-        "MAPE=%.2f%% (%.1f%% better vs %.2f%%) | MAE=₹%.0f | R2=%.4f",
+        "MAPE=%.2f%% (%.1f%% better vs %.2f%%) | MAE=₹%.0f | RMSE=₹%.0f | R2=%.4f",
         meta["model"], meta["cv_strategy"], meta["n_samples"], meta["n_unique_models"],
         meta["median_ape"], meta["median_ape_improvement_pct"], meta["baseline_median_ape"],
         meta["mape"], meta["mape_improvement_pct"], meta["baseline_mape"],
-        meta["mae"], meta["r2"],
+        meta["mae"], meta["rmse"], meta["r2"],
     )
     for b in meta.get("price_buckets", []):
         logging.info(

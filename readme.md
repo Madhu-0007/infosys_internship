@@ -38,11 +38,11 @@ data/*_matched_products.csv  &  data/price_history.csv
 │       ├── insights.py                  # Market insights & verified discounts tab
 │       └── ml_view.py                   # Interactive XGBoost price predictor, metrics & deal scanner
 ├── data/
-│   ├── mobiles_matched_products.csv     # 248 rows
-│   ├── laptops_matched_products.csv     # 338 rows
-│   ├── home_appliances_matched_products.csv # 310 rows
+│   ├── mobiles_matched_products.csv     # 279 rows
+│   ├── laptops_matched_products.csv     # 399 rows
+│   ├── home_appliances_matched_products.csv # 380 rows
 │   ├── mobiles_reviews_with_sentiment.csv   # 1,007 real review rows
-│   └── price_history.csv                # 912 append-only price snapshots
+│   └── price_history.csv                # 2,548 append-only price snapshots
 ├── models/
 │   └── xgb_price_model.pkl              # Single persisted XGBRegressor pipeline + CV metrics
 ├── .streamlit/config.toml               # Native Streamlit dark slate theme
